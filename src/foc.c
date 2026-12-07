@@ -107,30 +107,11 @@ static void pi_init(pi_t *p, int16_t kp, int16_t ki)
     p->integ = 0;
 }
 
-static uint16_t isqrt32(uint32_t x)
-{
-    uint32_t r = 0, bit = 1UL << 30;
-    while (bit > x)
-        bit >>= 2;
-    while (bit) {
-        if (x >= r + bit) {
-            x -= r + bit;
-            r = (r >> 1) + bit;
-        } else {
-            r >>= 1;
-        }
-        bit >>= 2;
-    }
-    return (uint16_t)r;
-}
-
 /* Space-vector modulation (min-max injection). ualpha/ubeta in Q15 of
- * FOC_U_SCALE; udc the DC-bus ADC result (32760 = 60.8 V). Duty 0..32767. */
-void foc_svm(int16_t ualpha, int16_t ubeta, int16_t udc, int16_t duty[3])
+ * FOC_U_SCALE; kdc = 2^27 / Udc (ADC result, 32760 = 60.8 V)
+ * compensates the DC-bus voltage. Duty 0..32767. */
+void foc_svm(int16_t ualpha, int16_t ubeta, int32_t kdc, int16_t duty[3])
 {
-    if (udc < 2000)
-        udc = 2000;
-    int32_t kdc = (32760L << 12) / udc;             /* Q12: U_SCALE / (Udc / sqrt 3) */
     int16_t ma = sat16(((int32_t)ualpha * kdc) >> 12);
     int16_t mb = sat16(((int32_t)ubeta * kdc) >> 12);
     int16_t v[3];
@@ -171,6 +152,10 @@ void foc_init(foc_t *f, uint16_t kind)
     f->w_filt = 0;
     f->sensorless = 0;
     f->stall_ticks = 0;
+    f->slow = 0;
+    f->kdc = (1L << 27) / 13000;                    /* 2^27 / Udc, about 24 V until measured */
+    f->inv_bemf = 0;
+    f->limq = 0;
     f->stalled = 0;
     f->th_err = 0;
     f->locked = 0;
@@ -200,11 +185,15 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
     int32_t dd = (int32_t)udl - mul(R_S, idl) - mul(wld, ig) - f->ed;
     f->ig_hat = sat16(f->ig_hat + ((dg * G_D) >> 12));
     f->id_hat = sat16(f->id_hat + ((dd * G_Q) >> 12));
-    /* Angle error: -e_gamma / e_delta (rotor ahead of the estimate > 0). */
+    /* Angle error: -e_gamma / e_delta (rotor ahead of the estimate > 0),
+     * with 1 / |e_delta| from the 1 kHz step. e_gamma is clamped to
+     * +-|e_delta| / 2 first: the error saturates at 0.5 rad anyway, and the
+     * product stays below 2^23. */
     int16_t err = 0;
-    int16_t den = f->w_est >= 0 ? f->ed : (int16_t)-f->ed;
-    if (den > VOLTS(0.15)) {
-        int32_t q = ((int32_t)-f->eg << 15) / den;
+    if (f->inv_bemf) {
+        int16_t lim = (int16_t)((f->w_est >= 0 ? f->ed : -f->ed) >> 1);
+        int16_t eg = f->eg > lim ? lim : f->eg < -lim ? (int16_t)-lim : f->eg;
+        int32_t q = ((int32_t)-eg * f->inv_bemf) >> 9;
         err = q > 16384 ? 16384 : q < -16384 ? -16384 : (int16_t)q;
         if (f->w_est < 0)
             err = (int16_t)-err;
@@ -235,6 +224,32 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
     int16_t target = f->speed_req_hz;
     int32_t step = (int32_t)RAMP_HZ_PER_S * 65536 / 10000;
     uint16_t th;
+    int16_t s, c;
+
+    /* Slowly changing quantities, once per ms each, on different ticks
+     * (a software division costs over 1000 cycles):
+     * - kdc = 2^27 / Udc for the DC-bus compensation: one Newton-Raphson
+     *   step, k += k (2^27 - Udc k) / 2^27, tracks the slow DC bus without
+     *   dividing;
+     * - the q-axis voltage limit sqrt(lim^2 - ud^2) ~ lim - ud^2 / (2 lim)
+     *   (1 / lim from kdc; lim = 0.9 Udc), for |ud| up to 0.7 lim;
+     * - the observer's 1 / |e_delta|: a division. */
+    if (++f->slow >= 10)
+        f->slow = 0;
+    if (f->slow == 0) {
+        int16_t u = f->udc < 4000 ? 4000 : f->udc;
+        int32_t d = (1L << 27) - (int32_t)u * f->kdc;
+        f->kdc += (f->kdc * (d >> 12)) >> 15;
+    } else if (f->slow == 3) {
+        int16_t ud = f->ud < 0 ? (int16_t)-f->ud : f->ud;
+        if (ud > (int16_t)(((int32_t)lim * 22938) >> 15))           /* 0.7 lim */
+            f->limq = (int16_t)(((int32_t)lim * 23396) >> 15);      /* 0.714 lim */
+        else
+            f->limq = (int16_t)(lim - (((((int32_t)ud * ud) >> 15) * f->kdc >> 12) * 18204 >> 15));
+    } else if (f->slow == 6) {
+        int16_t den = f->w_est >= 0 ? f->ed : (int16_t)-f->ed;
+        f->inv_bemf = den > VOLTS(0.15) ? (1L << 24) / den : 0;
+    }
 
     if (f->phase_ticks < FOC_ALIGN_TICKS)
         f->phase_ticks++;
@@ -264,6 +279,8 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
         f->ud = (int16_t)u;
         f->uq = 0;
         f->speed_hz = (int16_t)(f->f_ol >> 16);
+        s = foc_sin(th);
+        c = foc_cos(th);
     } else {
         if (aligning) {
             th = 0;
@@ -324,15 +341,15 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
                 f->iq_ref = iq > IQ_MAX ? IQ_MAX : iq < -IQ_MAX ? (int16_t)-IQ_MAX : (int16_t)iq;
             }
         }
-        int16_t s = foc_sin(th), c = foc_cos(th);
+        s = foc_sin(th);
+        c = foc_cos(th);
         f->id = sat16((((int32_t)ial * c) >> 15) + (((int32_t)ibe * s) >> 15));
         f->iq = sat16((((int32_t)ibe * c) >> 15) - (((int32_t)ial * s) >> 15));
         f->ud = pi_step(&f->pid, sat16((int32_t)f->id_ref - f->id), lim);
-        int16_t limq = (int16_t)isqrt32((uint32_t)((int32_t)lim * lim - (int32_t)f->ud * f->ud));
+        int16_t limq = f->limq < lim ? f->limq : lim;
         f->uq = pi_step(&f->piq, sat16((int32_t)f->iq_ref - f->iq), limq);
     }
-    int16_t s = foc_sin(th), c = foc_cos(th);
     f->ualpha = sat16((((int32_t)f->ud * c) >> 15) - (((int32_t)f->uq * s) >> 15));
     f->ubeta = sat16((((int32_t)f->ud * s) >> 15) + (((int32_t)f->uq * c) >> 15));
-    foc_svm(f->ualpha, f->ubeta, f->udc, duty);
+    foc_svm(f->ualpha, f->ubeta, f->kdc, duty);
 }

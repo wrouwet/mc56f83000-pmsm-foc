@@ -42,6 +42,11 @@ typedef struct {
     uint16_t blend;                     /* open-loop to observer angle, 0..2048 */
     int16_t th_off;                     /* ramp angle - observer angle at the switch */
     uint16_t stall_ticks;
+    /* recomputed at 1 kHz (they change slowly) */
+    uint16_t slow;
+    int32_t kdc;                        /* 2^27 / Udc (Q12: U_SCALE / (Udc / sqrt 3)) */
+    int32_t inv_bemf;                   /* 2^24 / |e_delta|, 0 below the threshold */
+    int16_t limq;                       /* q-axis voltage limit */
     uint16_t stalled;                   /* output: the rotor isn't following */
     /* speed loop */
     pi_t pis;
@@ -54,5 +59,5 @@ void foc_init(foc_t *f, uint16_t kind);
 void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3]);
 int16_t foc_sin(uint16_t th);
 int16_t foc_cos(uint16_t th);
-void foc_svm(int16_t ualpha, int16_t ubeta, int16_t udc, int16_t duty[3]);
+void foc_svm(int16_t ualpha, int16_t ubeta, int32_t kdc, int16_t duty[3]);
 #endif

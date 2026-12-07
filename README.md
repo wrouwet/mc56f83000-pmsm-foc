@@ -105,12 +105,14 @@ ADC range) are constants at the top of `src/foc.c` and `src/main.c`.
 | Speed range in sensorless FOC | 40-120 Hz el (1200-3600 rpm), both directions; steps followed within 1 Hz |
 | Phase current at constant speed | 0.2 A (40 Hz el) to 0.4 A (120 Hz el) peak |
 | Back-EMF seen by the observer | 4.7 V at 50 Hz el, 7.5 V at 80 Hz el |
-| Fast loop | about 4300 of the 10 000 cycles per PWM period (43 % CPU at 100 MHz) |
+| Fast loop | 3070-3260 of the 10 000 cycles per PWM period (31-33 % CPU at 100 MHz) |
 | Code size | about 7.6 K words |
 
 Not done (compared with NXP's example): FreeMASTER, the encoder/position
 loop, motor parameter identification, field weakening, and speed-dependent
-tuning. The fast loop is plain C and has not been optimized yet.
+tuning. The fast loop is plain C; slowly changing quantities (1/Udc by a
+Newton-Raphson step, the q-axis voltage limit, 1/back-EMF) are updated at
+1 kHz on separate ticks, so no tick carries more than one division.
 
 ## References
 
