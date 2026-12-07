@@ -1,0 +1,53 @@
+# mc56f83000-pmsm-foc: sensorless field-oriented control of a PMSM on the
+# MC56F83000-EVK with the FRDM-MC-LVPMSM power stage (see README.md).
+# Needs a built dsp56800ex-open-toolchain next to this directory (or set
+# TOOLCHAIN=...): its clang, assembler, runtime and probe tool.
+#   make         build/pmsm-foc.bin
+#   make flash   program it and run it (before connecting the 24 V supply!)
+#   make uart    serial console: d demo, r run, s stop, +/- speed, m mode,
+#                c clear fault, ? status
+
+TOOLCHAIN ?= ../dsp56800ex-open-toolchain
+LLVM    ?= $(firstword $(wildcard $(abspath $(TOOLCHAIN)/bin)) $(abspath $(TOOLCHAIN)/../llvm-build/bin))
+PYTHON  ?= python3
+OPT     ?= -O2
+CC      := $(LLVM)/clang --target=dsc $(OPT) -g -ffreestanding -fno-builtin -I$(TOOLCHAIN)/include -Isrc
+AS      := $(PYTHON) $(TOOLCHAIN)/tools/dsc-as
+PROBE   := $(PYTHON) $(TOOLCHAIN)/tools/dsc-probe
+
+OUT     := build/pmsm-foc
+ASMS    := build/main.s build/foc.s build/board.s
+HDRS    := src/foc.h src/motor_hw.h src/board.h
+
+all: $(OUT).bin
+
+build/board.s: src/board.c $(HDRS) | build
+	$(CC) -DBOARD_QSCI0 -S $< -o $@
+
+build/%.s: src/%.c $(HDRS) | build
+	$(CC) -S $< -o $@
+
+RUNTIME := $(addprefix $(TOOLCHAIN)/runtime/,$(shell $(MAKE) -s -C $(TOOLCHAIN)/runtime list))
+
+$(RUNTIME):
+	$(MAKE) -C $(TOOLCHAIN)/runtime
+
+$(OUT).bin: $(ASMS) $(RUNTIME) | build
+	$(AS) -o $@ -l $(OUT).lst $(TOOLCHAIN)/runtime/crt0.asm $(ASMS) $(addprefix -L ,$(RUNTIME))
+
+build:
+	mkdir -p $@
+
+flash: $(OUT).bin
+	$(PROBE) flash 0 $<
+
+uart:
+	$(TOOLCHAIN)/tools/uart-console
+
+gdb: $(OUT).bin
+	$(PYTHON) $(TOOLCHAIN)/tools/dsc-gdb $<
+
+clean:
+	rm -rf build
+
+.PHONY: all flash uart gdb clean

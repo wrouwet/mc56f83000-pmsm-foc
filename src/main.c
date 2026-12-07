@@ -1,0 +1,430 @@
+/* pmsm-foc: 3-phase PMSM control on the MC56F83000-EVK with the
+ * FRDM-MC-LVPMSM power stage, written from scratch in fixed point.
+ *
+ * 10 kHz PWM; the ADC samples the three phase currents and the DC-bus
+ * voltage at the start of each PWM period (low-side shunts conducting),
+ * and its end-of-scan interrupt runs the fast loop. Control modes:
+ *   - scalar (V/f): open-loop rotating voltage vector
+ *   - current FOC with an open-loop angle (start-up)
+ *   - sensorless speed FOC: back-EMF observer in the estimated d-q frame
+ *     and a tracking (PLL) observer for angle and speed
+ * Protection: comparator C on the DC-bus current trips PWM fault 0 in
+ * hardware; the fast loop trips on phase current and DC-bus voltage.
+ *
+ * Commands on the UART (115200 8N1, tools/uart-console) and SW2:
+ *   r run   s stop   + / - speed   m mode   c clear fault   ? status
+ *   d demo on/off: the default at power-up; runs a speed profile in
+ *     sensorless FOC forever (both directions, with stops and restarts)
+ *     and restarts 3 s after a fault. */
+
+#include <stdint.h>
+#include "board.h"
+#include "motor_hw.h"
+#include "foc.h"
+
+/* Demo profile: electrical Hz (0 = stopped) and duration in 0.2 s ticks. */
+static const struct { int16_t hz; uint16_t ticks; } demo[] = {
+    {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {0, 15},
+    {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
+};
+#define N_DEMO (sizeof demo / sizeof demo[0])
+
+/* ---- Motor: Linix 45ZWN24-40 ---- */
+#define POLE_PAIRS      2
+#define RS_OHM          0.55
+#define LD_H            0.000403
+#define LQ_H            0.000512
+#define KE_VS           0.0154          /* V s / rad (electrical) */
+
+/* ---- Limits ---- */
+#define I_TRIP_A        4.0             /* phase current trip (software) */
+#define U_DCB_MIN_V     18.0
+#define U_DCB_MAX_TRIP  30.0
+
+#define Q15(x)          ((int16_t)((x) * 32768.0 + ((x) < 0 ? -0.5 : 0.5)))
+#define AMPS(a)         Q15((a) / I_MAX_A)
+#define VOLTS_DCB(v)    ((int16_t)((v) / U_DCB_MAX_V * 32760.0))
+
+enum state { ST_STOP, ST_CALIB, ST_ALIGN, ST_RUN, ST_FAULT };
+enum mode { MODE_SCALAR, MODE_FOC_OPENLOOP, MODE_FOC_SENSORLESS, N_MODES };
+static const char *const mode_name[] = {"scalar V/f", "current FOC, open-loop angle",
+                                        "sensorless speed FOC"};
+enum fault { F_OVERCURRENT_HW = 1, F_OVERCURRENT = 2, F_UNDERVOLT = 4, F_OVERVOLT = 8,
+             F_STALL = 16 };
+
+/* Shared with the fast loop. */
+static volatile uint16_t state = ST_STOP;
+static volatile uint16_t mode = MODE_FOC_SENSORLESS;
+static volatile uint16_t faults;
+static volatile int16_t speed_req_hz = 30;  /* electrical Hz, set from the UART */
+static volatile uint16_t run_req;
+static volatile uint32_t isr_count;
+static volatile uint16_t isr_cycles, isr_cycles_max;
+
+static int32_t off_a, off_b, off_c;         /* current offsets (raw << 8 sums) */
+static uint16_t calib_n;
+static uint16_t timer;                      /* fast-loop ticks in a state */
+static foc_t foc;
+
+/* Telemetry, written by the fast loop. */
+static volatile int16_t t_udc, t_ia, t_ib, t_ic, t_ipk, t_speed, t_obs, t_ed, t_iq;
+
+static void pwm_outputs(int on)
+{
+    DSC_REG16(PWMA_OUTEN) = on ? PWM_OUTEN_ALL : 0;
+}
+
+static void pwm_duty(const int16_t d[3])
+{
+    /* d: 0..32767 = 0..100 % high side; center-aligned around 0. */
+    for (int16_t k = 0; k < 3; k++) {
+        int16_t h = (int16_t)(((int32_t)d[k] * PWM_HALF) >> 15);
+        DSC_REG16(PWMA_SM(k) + PWM_VAL2) = (uint16_t)-h;
+        DSC_REG16(PWMA_SM(k) + PWM_VAL3) = (uint16_t)h;
+    }
+    DSC_REG16(PWMA_MCTRL) = PWM_MCTRL_RUN | PWM_MCTRL_LDOK;
+}
+
+static void pwm_init(void)
+{
+    static const int16_t half[3] = {16384, 16384, 16384};
+    DSC_REG16(SIM_PCE3) |= PCE3_PWMA012;
+    DSC_REG16(PWMA_OUTEN) = 0;
+    for (int16_t k = 0; k < 3; k++) {
+        uint16_t sm = PWMA_SM(k);
+        DSC_REG16(sm + PWM_CTRL2) = k ? PWM_CTRL2_SLAVE : 0;
+        DSC_REG16(sm + PWM_CTRL) = PWM_CTRL_FULL;
+        DSC_REG16(sm + PWM_INIT) = (uint16_t)-PWM_HALF;
+        DSC_REG16(sm + PWM_VAL0) = 0;
+        DSC_REG16(sm + PWM_VAL1) = PWM_HALF - 1;
+        DSC_REG16(sm + PWM_VAL4) = (uint16_t)(-PWM_HALF + 20);   /* ADC trigger */
+        DSC_REG16(sm + PWM_VAL5) = 0;
+        DSC_REG16(sm + PWM_OCTRL) = 0;
+        DSC_REG16(sm + PWM_TCTRL) = k ? 0 : PWM_TCTRL_VAL4;
+        DSC_REG16(sm + PWM_DISMAP0) = 0xFF11;   /* fault 0 disables A and B */
+        DSC_REG16(sm + PWM_DISMAP1) = 0xFF00;
+        DSC_REG16(sm + PWM_DTCNT0) = PWM_DEADTIME;
+        DSC_REG16(sm + PWM_DTCNT1) = PWM_DEADTIME;
+        DSC_REG16(sm + PWM_STS) = 0xFFFF;
+    }
+    DSC_REG16(PWMA_MASK) = 0;
+    DSC_REG16(PWMA_SWCOUT) = 0;
+    DSC_REG16(PWMA_DTSRCSEL) = 0;
+    DSC_REG16(PWMA_FFILT0) = PWM_FFILT0_INIT;
+    DSC_REG16(PWMA_FCTRL20) = 0;
+    DSC_REG16(PWMA_FCTRL0) = PWM_FCTRL0_SAFE;
+    DSC_REG16(PWMA_FSTS0) = PWM_FSTS0_FFULL0 | PWM_FSTS0_FFLAG0;
+    pwm_duty(half);
+    /* Pins GPIOE0-5: PWMA_0B, 0A, 1B, 1A, 2B, 2A (mux 0). */
+    DSC_REG16(SIM_PCE0) |= PCE0_GPIOE_BIT;
+    DSC_REG16(GPIOE_BASE + GPIO_PER) |= 0x003F;
+}
+
+static void adc_init(void)
+{
+    DSC_REG16(SIM_PCE2) |= PCE2_ADC;
+    DSC_REG16(SIM_PCE0) |= PCE0_GPIOA_BIT | PCE0_GPIOB_BIT;
+    DSC_REG16(GPIOA_BASE + GPIO_PER) |= 0x0007;       /* ANA0 Ia, ANA1 Ic, ANA2 Udc */
+    DSC_REG16(GPIOB_BASE + GPIO_PER) |= 0x000D;       /* ANB0 Ib, ANB2 Idc, ANB3 Ic */
+    DSC_REG16(ADC_CTRL1) = 0x4000;                    /* STOP0 while configuring */
+    DSC_REG16(ADC_CTRL2) = ADC_CTRL2_DIV4 | ADC_CTRL2_SIMULT | ADC_CTRL2_SYNC1;
+    /* Converter A: S0 ANA0 (Ia), S1 ANA1 (Ic), S2 ANA2 (Udc);
+     * converter B: S8 ANB0 (Ib), S9 ANB3 (Ic), S10 ANB0. */
+    DSC_REG16(ADC_CLIST1) = 0x2210;
+    DSC_REG16(ADC_CLIST2) = 0x2222;
+    DSC_REG16(ADC_CLIST3) = 0x88B8;
+    DSC_REG16(ADC_CLIST4) = 0x8888;
+    DSC_REG16(ADC_SDIS) = 0xF8F8;
+    DSC_REG16(ADC_SDIS2) = 0xFFFF;
+    DSC_REG16(ADC_PWR) = ADC_PWR_UP;
+    while (DSC_REG16(ADC_PWR) & ADC_PWR_PSTS)
+        ;
+    DSC_REG16(ADC_STAT) = ADC_STAT_EOSI0;
+    DSC_REG16(ADC_CTRL1) = ADC_CTRL1_TRIG_PARALLEL | ADC_CTRL1_EOSIE0 | ADC_CTRL1_SYNC0;
+}
+
+static void protection_init(void)
+{
+    /* Comparator C: CMPC_IN3 (DC-bus current) above DAC 63/64 of 3.3 V. */
+    DSC_REG16(SIM_PCE2) |= PCE2_CMPC;
+    DSC_REG16(CMPC_CR0) = 0x10;
+    DSC_REG16(CMPC_FPR) = 0x01;
+    DSC_REG16(CMPC_DACCR) = 0xBF;
+    DSC_REG16(CMPC_MUXCR) = 0x9F;
+    DSC_REG16(CMPC_CR1) = 0x11;
+    /* Crossbar: CMPC_OUT -> PWMA fault 0 (out 29); PWMA0 OUT_TRIG0 (in 28)
+     * -> ADCA_SYNC (out 12). SIM: fault 0 input from XB_OUT29, crossbar
+     * input 28 from PWMA0. */
+    DSC_REG16(SIM_IPS0) |= 0x0001;
+    DSC_REG16(SIM_PWM_SEL) |= 0x0100;
+    DSC_REG16(XBARA_SEL(14)) = (DSC_REG16(XBARA_SEL(14)) & 0x00FF) | (XB_IN_CMPC_OUT << 8);
+    DSC_REG16(XBARA_SEL(6)) = (DSC_REG16(XBARA_SEL(6)) & 0xFF00) | XB_IN_PWMA0_TRG;
+}
+
+static void fault(uint16_t f)
+{
+    pwm_outputs(0);
+    faults |= f;
+    state = ST_FAULT;
+}
+
+static int16_t abs16(int16_t x)
+{
+    return x < 0 ? (int16_t)-x : x;
+}
+
+/* Fast loop: ADC end of scan, 10 kHz. */
+__attribute__((interrupt)) void __vec_30(void)
+{
+    uint32_t t0 = cycles();
+    int16_t ra = (int16_t)DSC_REG16(ADC_RSLT(0));
+    int16_t rc = (int16_t)DSC_REG16(ADC_RSLT(1));
+    int16_t rb = (int16_t)DSC_REG16(ADC_RSLT(8));
+    int16_t udc = (int16_t)DSC_REG16(ADC_RSLT(2));
+    DSC_REG16(ADC_STAT) = ADC_STAT_EOSI0;
+    isr_count++;
+    t_udc = udc;
+
+    if (DSC_REG16(PWMA_FSTS0) & PWM_FSTS0_FFLAG0) {
+        if (state != ST_STOP && state != ST_FAULT)
+            fault(F_OVERCURRENT_HW);
+        else
+            faults |= F_OVERCURRENT_HW;
+    }
+
+    /* Phase currents (Q15 of I_MAX), positive into the motor: the
+     * amplifiers' output rises with it (measured: 1 V on phase A gives
+     * ia > 0, ib = ic < 0). */
+    int16_t ia = (int16_t)(ra - (off_a >> 8));
+    int16_t ib = (int16_t)(rb - (off_b >> 8));
+    int16_t ic = (int16_t)(rc - (off_c >> 8));
+    t_ia = ia;
+    t_ib = ib;
+    t_ic = ic;
+    int16_t pk = abs16(ia);
+    if (abs16(ib) > pk)
+        pk = abs16(ib);
+    if (abs16(ic) > pk)
+        pk = abs16(ic);
+    if (pk > t_ipk)
+        t_ipk = pk;
+
+    if (state == ST_ALIGN || state == ST_RUN) {
+        if (pk > AMPS(I_TRIP_A))
+            fault(F_OVERCURRENT);
+        else if (udc < VOLTS_DCB(U_DCB_MIN_V))
+            fault(F_UNDERVOLT);
+        else if (udc > VOLTS_DCB(U_DCB_MAX_TRIP))
+            fault(F_OVERVOLT);
+    }
+
+    switch (state) {
+    case ST_STOP:
+        if (run_req && !faults) {
+            run_req = 0;
+            off_a = off_b = off_c = 0;
+            calib_n = 0;
+            state = ST_CALIB;
+        }
+        break;
+    case ST_CALIB:
+        /* Offsets with the outputs off: 256 samples. */
+        off_a += ra;
+        off_b += rb;
+        off_c += rc;
+        if (++calib_n == 256) {
+            foc_init(&foc, mode == MODE_SCALAR ? FOC_SCALAR
+                         : mode == MODE_FOC_OPENLOOP ? FOC_OPENLOOP : FOC_SENSORLESS);
+            timer = 0;
+            state = ST_ALIGN;
+            pwm_outputs(1);
+        }
+        break;
+    case ST_ALIGN:
+    case ST_RUN: {
+        int16_t duty[3];
+        foc.speed_req_hz = speed_req_hz;
+        foc.udc = udc;
+        foc_fast(&foc, ia, ib, ic, duty);
+        pwm_duty(duty);
+        if (state == ST_ALIGN && ++timer >= FOC_ALIGN_TICKS)
+            state = ST_RUN;
+        t_speed = foc.speed_hz;
+        if (foc.stalled)
+            fault(F_STALL);
+        t_obs = (int16_t)(((int32_t)foc.w_filt * 400) >> 15);
+        t_ed = foc.ed;
+        t_iq = foc.iq;
+        break;
+    }
+    default:
+        break;
+    }
+    uint16_t c = (uint16_t)(cycles() - t0);
+    isr_cycles = c;
+    if (c > isr_cycles_max)
+        isr_cycles_max = c;
+}
+
+static int uart_getc(void)
+{
+    /* Both UARTs: QSCI2 is the EVK's default probe routing, QSCI0 the one
+     * the motor-control jumper setting uses. */
+    if (DSC_REG16(QSCI2_BASE + QSCI_STAT) & QSCI_STAT_RDRF)
+        return DSC_REG16(QSCI2_BASE + QSCI_DATA) & 0xFF;
+    if (DSC_REG16(QSCI0_BASE + QSCI_STAT) & QSCI_STAT_RDRF)
+        return DSC_REG16(QSCI0_BASE + QSCI_DATA) & 0xFF;
+    return -1;
+}
+
+static void stop(void)
+{
+    static const int16_t half[3] = {16384, 16384, 16384};
+    pwm_outputs(0);
+    pwm_duty(half);
+    if (state != ST_FAULT)
+        state = ST_STOP;
+}
+
+/* Fixed-point values as text: x / 32768 * scale with two decimals. */
+static void print_scaled(int16_t x, int16_t scale100)
+{
+    int32_t v = ((int32_t)x * scale100) >> 15;     /* hundredths */
+    if (v < 0) {
+        printf("-");
+        v = -v;
+    }
+    printf("%ld.%02ld", (long)(v / 100), (long)(v % 100));
+}
+
+static void status(void)
+{
+    static const char *const sname[] = {"STOP", "CALIB", "ALIGN", "RUN", "FAULT"};
+    printf("%s %s | Udc ", sname[state], mode_name[mode]);
+    print_scaled(t_udc, (int16_t)(U_DCB_MAX_V * 100 * 32768.0 / 32760.0));
+    printf(" V | req %d Hz el | est %d Hz el | Ipk ", speed_req_hz, t_speed);
+    print_scaled(t_ipk, (int16_t)(I_MAX_A * 100));
+    printf(" A | ia ");
+    print_scaled(t_ia, (int16_t)(I_MAX_A * 100));
+    printf(" ib ");
+    print_scaled(t_ib, (int16_t)(I_MAX_A * 100));
+    printf(" iq ");
+    print_scaled(t_iq, (int16_t)(I_MAX_A * 100));
+    printf(" | observer %d Hz, BEMF ", t_obs);
+    print_scaled(t_ed, 3510);
+    printf(" V | isr %u cyc | faults %x\n", isr_cycles, faults);
+    t_ipk = 0;
+}
+
+int main(void)
+{
+    board_init();
+    DSC_REG16(SIM_PCE0) |= PCE0_GPIOF_BIT;
+    printf("\npmsm-foc: Linix 45ZWN24-40 on FRDM-MC-LVPMSM, 10 kHz PWM\n");
+    printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status\n");
+    printf("demo mode: on (sensorless speed FOC, speed profile forever)\n");
+    pwm_init();
+    adc_init();
+    protection_init();
+    /* The comparator's output can glitch while it powers up: let it
+     * settle, then clear the fault flag it may have set. */
+    for (uint32_t t0 = cycles(); cycles() - t0 < CORE_HZ / 1000;)
+        ;
+    DSC_REG16(PWMA_FSTS0) = PWM_FSTS0_FFULL0 | PWM_FSTS0_FFLAG0;
+    DSC_REG16(INTC_VBA) = 0;
+    DSC_REG16(INTC_IPR2) = (DSC_REG16(INTC_IPR2) & ~INTC_IPR2_ADC_CC0_MASK) | INTC_IPR2_ADC_CC0_L2;
+    DSC_REG16(PWMA_MCTRL) = PWM_MCTRL_RUN | PWM_MCTRL_LDOK;   /* PWM runs, outputs off */
+    __asm__ volatile("bfclr #$0300,SR");
+
+    uint32_t next = cycles();
+    uint16_t sw_prev = SW2_MASK;
+    uint16_t demo_on = 1, demo_i = N_DEMO - 1, demo_left = 10, fault_wait = 0;   /* start after 2 s */
+    for (;;) {
+        int ch = uart_getc();
+        uint16_t sw = DSC_REG16(GPIOF_BASE + 0x0A) & SW2_MASK;      /* RAWDATA */
+        if (sw_prev && !sw)
+            ch = state == ST_STOP ? 'r' : 's';
+        sw_prev = sw;
+        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == 'm')) {
+            demo_on = 0;                                /* manual control */
+            printf("demo off\n");
+        }
+        switch (ch) {
+        case 'd':
+            demo_on = !demo_on;
+            printf("demo %s\n", demo_on ? "on" : "off");
+            if (!demo_on)
+                stop();
+            demo_i = N_DEMO - 1;
+            demo_left = 5;
+            break;
+        case 'r':
+            if (state == ST_STOP)
+                run_req = 1;
+            break;
+        case 's':
+            stop();
+            break;
+        case '+':
+            if (speed_req_hz < 120)
+                speed_req_hz += 5;
+            break;
+        case '-':
+            if (speed_req_hz > -120)
+                speed_req_hz -= 5;
+            break;
+        case 'm':
+            if (state == ST_STOP)
+                mode = (uint16_t)((mode + 1) % N_MODES);
+            break;
+        case 'c':
+            if (state == ST_FAULT || state == ST_STOP) {
+                DSC_REG16(PWMA_FSTS0) = PWM_FSTS0_FFULL0 | PWM_FSTS0_FFLAG0;
+                faults = 0;
+                state = ST_STOP;
+            }
+            break;
+        case '?':
+            status();
+            break;
+        default:
+            break;
+        }
+        if (ch > 0 && ch != '?')
+            status();
+        if ((int32_t)(cycles() - next) >= 0) {
+            next += CORE_HZ / 5;
+            if (demo_on) {
+                if (state == ST_FAULT) {
+                    if (++fault_wait >= 15) {           /* 3 s, then restart */
+                        printf("demo: restarting after fault %x\n", faults);
+                        DSC_REG16(PWMA_FSTS0) = PWM_FSTS0_FFULL0 | PWM_FSTS0_FFLAG0;
+                        faults = 0;
+                        state = ST_STOP;
+                        fault_wait = 0;
+                        demo_i = N_DEMO - 1;
+                        demo_left = 1;
+                    }
+                } else if (--demo_left == 0) {
+                    int16_t prev = speed_req_hz;
+                    demo_i = (uint16_t)((demo_i + 1) % N_DEMO);
+                    demo_left = demo[demo_i].ticks;
+                    int16_t hz = demo[demo_i].hz;
+                    if (hz == 0) {
+                        stop();
+                    } else {
+                        if ((hz < 0) != (prev < 0) && state != ST_STOP)
+                            stop();                     /* reverse only from standstill */
+                        speed_req_hz = hz;
+                        if (state == ST_STOP) {
+                            mode = MODE_FOC_SENSORLESS;
+                            run_req = 1;
+                        }
+                    }
+                }
+            }
+            if (state == ST_RUN || state == ST_ALIGN || state == ST_FAULT)
+                status();
+        }
+    }
+}

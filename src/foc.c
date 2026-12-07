@@ -1,0 +1,338 @@
+/* Field-oriented control of a PMSM in fixed point: Clarke/Park, d-q
+ * current PI loops, space-vector modulation, an open-loop start-up ramp,
+ * a back-EMF observer in the estimated d-q (gamma-delta) frame with a
+ * tracking observer for angle and speed, and a speed PI loop.
+ * Motor: Linix 45ZWN24-40 (parameters below), 10 kHz fast loop. */
+#include "foc.h"
+
+/* Motor */
+#define RS      0.55                    /* ohm */
+#define LD      0.000403                /* H */
+#define LQ      0.000512                /* H */
+#define PI_F    3.14159265358979
+
+#define KI2U    (FOC_I_SCALE / FOC_U_SCALE)
+#define W_S     (2 * PI_F * FOC_F_SCALE)
+#define Q15F(x) ((int16_t)((x) * 32768.0 + 0.5))
+#define AMPS(a) Q15F((a) / FOC_I_SCALE)
+#define VOLTS(v) Q15F((v) / FOC_U_SCALE)
+
+/* Current loops: zeta = 1, 288 Hz. */
+#define WC      (2 * PI_F * 288)
+#define KP_D    Q15F((2 * WC * LD - RS) * KI2U)
+#define KI_D    Q15F(WC * WC * LD * FOC_TS * KI2U)
+#define KP_Q    Q15F((2 * WC * LQ - RS) * KI2U)
+#define KI_Q    Q15F(WC * WC * LQ * FOC_TS * KI2U)
+/* BEMF observer: current model error PI, zeta = 1, 300 Hz. */
+#define WO      (2 * PI_F * 300)
+#define KP_OD   Q15F(2 * WO * LD * KI2U)
+#define KI_OD   Q15F(WO * WO * LD * FOC_TS * KI2U)
+#define KP_OQ   Q15F(2 * WO * LQ * KI2U)
+#define KI_OQ   Q15F(WO * WO * LQ * FOC_TS * KI2U)
+#define G_D     ((int16_t)(FOC_TS / LD / KI2U * 4096 + 0.5))     /* Q12 */
+#define G_Q     ((int16_t)(FOC_TS / LQ / KI2U * 4096 + 0.5))
+#define R_S     Q15F(RS * KI2U)
+#define WL_D    Q15F(W_S * LD * KI2U)
+#define WL_Q    Q15F(W_S * LQ * KI2U)
+/* Tracking observer: angle error (Q15 of 1 rad) to speed, 70 Hz. */
+#define WT      (2 * PI_F * 70)
+#define KP_T    Q15F(2 * WT / W_S)
+#define KI_T    Q15F(WT * WT * FOC_TS / W_S)
+#define TH_PER_W 5243                   /* FOC_F_SCALE * Ts * 2^32 / 2^15 */
+
+/* Start-up and speed loop */
+#define I_ALIGN         AMPS(1.0)
+#define I_START         AMPS(1.2)
+#define MERGE_HZ        40
+#define RAMP_HZ_PER_S   80
+#define U_BOOST         VOLTS(1.0)
+#define V_PER_HZ        VOLTS(0.12)
+#define IQ_MAX          AMPS(2.0)
+/* Speed PI on the error in Hz (electrical): iq (Q15 of FOC_I_SCALE) per
+ * Hz, and the integral's step per ms in 1/256 of that. */
+#define KP_SPEED        ((int32_t)(0.01 / FOC_I_SCALE * 32768))      /* 0.01 A/Hz */
+#define KI_SPEED        ((int32_t)(0.0005 / FOC_I_SCALE * 32768 * 256))  /* 0.0005 A/Hz/ms */
+
+static const int16_t quarter[65] = {
+    0, 804, 1608, 2410, 3212, 4011, 4808, 5602, 6393, 7179, 7962, 8739, 9512,
+    10278, 11039, 11793, 12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530, 18204, 18868,
+    19519, 20159, 20787, 21403, 22005, 22594, 23170, 23731, 24279, 24811, 25329, 25832, 26319,
+    26790, 27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956, 30273, 30571, 30852, 31113,
+    31356, 31580, 31785, 31971, 32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757, 32767,
+};
+
+int16_t foc_sin(uint16_t th)
+{
+    uint16_t f = th & 0x3FFF;
+    if (th & 0x4000)
+        f = (uint16_t)(0x4000 - f);
+    uint16_t i = f >> 8;
+    int16_t s = quarter[i];
+    if (i < 64)
+        s = (int16_t)(s + (((int32_t)(quarter[i + 1] - s) * (int16_t)(f & 0xFF)) >> 8));
+    return th & 0x8000 ? (int16_t)-s : s;
+}
+
+int16_t foc_cos(uint16_t th)
+{
+    return foc_sin((uint16_t)(th + 0x4000));
+}
+
+static int16_t sat16(int32_t x)
+{
+    return x > 32767 ? 32767 : x < -32768 ? -32768 : (int16_t)x;
+}
+
+static int16_t mul(int16_t a, int16_t b)
+{
+    return (int16_t)(((int32_t)a * b) >> 15);
+}
+
+static int16_t pi_step(pi_t *p, int16_t err, int16_t lim)
+{
+    int32_t l = (int32_t)lim << 15;
+    p->integ += (int32_t)p->ki * err;
+    if (p->integ > l)
+        p->integ = l;
+    if (p->integ < -l)
+        p->integ = -l;
+    int32_t out = (((int32_t)p->kp * err) >> 15) + (p->integ >> 15);
+    return out > lim ? lim : out < -lim ? (int16_t)-lim : (int16_t)out;
+}
+
+static void pi_init(pi_t *p, int16_t kp, int16_t ki)
+{
+    p->kp = kp;
+    p->ki = ki;
+    p->integ = 0;
+}
+
+static uint16_t isqrt32(uint32_t x)
+{
+    uint32_t r = 0, bit = 1UL << 30;
+    while (bit > x)
+        bit >>= 2;
+    while (bit) {
+        if (x >= r + bit) {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint16_t)r;
+}
+
+/* Space-vector modulation (min-max injection). ualpha/ubeta in Q15 of
+ * FOC_U_SCALE; udc the DC-bus ADC result (32760 = 60.8 V). Duty 0..32767. */
+void foc_svm(int16_t ualpha, int16_t ubeta, int16_t udc, int16_t duty[3])
+{
+    if (udc < 2000)
+        udc = 2000;
+    int32_t kdc = (32760L << 12) / udc;             /* Q12: U_SCALE / (Udc / sqrt 3) */
+    int16_t ma = sat16(((int32_t)ualpha * kdc) >> 12);
+    int16_t mb = sat16(((int32_t)ubeta * kdc) >> 12);
+    int16_t v[3];
+    v[0] = ma;
+    v[1] = sat16(-(ma >> 1) + (((int32_t)mb * 28378) >> 15));
+    v[2] = sat16(-(ma >> 1) - (((int32_t)mb * 28378) >> 15));
+    int16_t mx = v[0], mn = v[0];
+    for (int16_t k = 1; k < 3; k++) {
+        if (v[k] > mx)
+            mx = v[k];
+        if (v[k] < mn)
+            mn = v[k];
+    }
+    int32_t off = -(((int32_t)mx + mn) >> 1);
+    for (int16_t k = 0; k < 3; k++) {
+        int32_t d = 16384 + (((v[k] + off) * 18919L) >> 15);    /* 1 / sqrt 3 */
+        duty[k] = d < 0 ? 0 : d > 32767 ? 32767 : (int16_t)d;
+    }
+}
+
+void foc_init(foc_t *f, uint16_t kind)
+{
+    f->kind = kind;
+    f->th_ol = 0;
+    f->f_ol = 0;
+    pi_init(&f->pid, KP_D, KI_D);
+    pi_init(&f->piq, KP_Q, KI_Q);
+    pi_init(&f->peg, KP_OD, KI_OD);
+    pi_init(&f->ped, KP_OQ, KI_OQ);
+    f->pis.integ = 0;
+    f->id_ref = f->iq_ref = 0;
+    f->id = f->iq = f->ud = f->uq = 0;
+    f->th_est = 0;
+    f->w_est = 0;
+    f->w_integ = 0;
+    f->ig_hat = f->id_hat = 0;
+    f->eg = f->ed = 0;
+    f->w_filt = 0;
+    f->sensorless = 0;
+    f->stall_ticks = 0;
+    f->stalled = 0;
+    f->th_err = 0;
+    f->locked = 0;
+    f->blend = 0;
+    f->tick = 0;
+    f->phase_ticks = 0;
+    f->speed_hz = 0;
+    f->ualpha = f->ubeta = 0;
+}
+
+/* Back-EMF observer in the estimated frame and tracking observer. ia, ib
+ * are alpha-beta currents; u the voltage applied over the coming period. */
+static void observer(foc_t *f, int16_t ial, int16_t ibe)
+{
+    uint16_t th = (uint16_t)(f->th_est >> 16);
+    int16_t s = foc_sin(th), c = foc_cos(th);
+    int16_t ig = sat16((((int32_t)ial * c) >> 15) + (((int32_t)ibe * s) >> 15));
+    int16_t idl = sat16((((int32_t)ibe * c) >> 15) - (((int32_t)ial * s) >> 15));
+    int16_t ug = sat16((((int32_t)f->ualpha * c) >> 15) + (((int32_t)f->ubeta * s) >> 15));
+    int16_t udl = sat16((((int32_t)f->ubeta * c) >> 15) - (((int32_t)f->ualpha * s) >> 15));
+    /* BEMF estimates: PI on the model's current error. */
+    f->eg = pi_step(&f->peg, sat16((int32_t)f->ig_hat - ig), 32000);
+    f->ed = pi_step(&f->ped, sat16((int32_t)f->id_hat - idl), 32000);
+    /* Current model, one step ahead. */
+    int16_t wlq = mul(f->w_est, WL_Q), wld = mul(f->w_est, WL_D);
+    int32_t dg = (int32_t)ug - mul(R_S, ig) + mul(wlq, idl) - f->eg;
+    int32_t dd = (int32_t)udl - mul(R_S, idl) - mul(wld, ig) - f->ed;
+    f->ig_hat = sat16(f->ig_hat + ((dg * G_D) >> 12));
+    f->id_hat = sat16(f->id_hat + ((dd * G_Q) >> 12));
+    /* Angle error: -e_gamma / e_delta (rotor ahead of the estimate > 0). */
+    int16_t err = 0;
+    int16_t den = f->w_est >= 0 ? f->ed : (int16_t)-f->ed;
+    if (den > VOLTS(0.15)) {
+        int32_t q = ((int32_t)-f->eg << 15) / den;
+        err = q > 16384 ? 16384 : q < -16384 ? -16384 : (int16_t)q;
+        if (f->w_est < 0)
+            err = (int16_t)-err;
+    }
+    f->th_err = err;
+    if (!f->sensorless && f->kind != FOC_OPENLOOP) {
+        /* Start-up: the ramp's speed preloads the tracking observer, so
+         * only the angle has to converge (Hz << 16 to Q15 of F_SCALE). */
+        f->w_integ = f->f_ol * 41;
+    } else if (f->kind == FOC_OPENLOOP) {
+        f->w_integ = f->f_ol * 41;
+    }
+    f->w_integ += (int32_t)KI_T * err;
+    if (f->w_integ > (32000L << 15))
+        f->w_integ = 32000L << 15;
+    if (f->w_integ < -(32000L << 15))
+        f->w_integ = -(32000L << 15);
+    f->w_est = sat16((((int32_t)KP_T * err) >> 15) + (f->w_integ >> 15));
+    f->th_est += (uint32_t)((int32_t)f->w_est * TH_PER_W);
+    f->w_filt = (int16_t)(f->w_filt + ((f->w_est - f->w_filt) >> 5));
+}
+
+void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
+{
+    int16_t lim = (int16_t)(((int32_t)f->udc * 29491) >> 15);    /* 0.9 Udc / sqrt 3 */
+    int16_t ial = (int16_t)((2L * ia - ib - ic) * 10923 >> 15);   /* / 3 */
+    int16_t ibe = (int16_t)(((int32_t)ib - ic) * 18919 >> 15);    /* / sqrt 3 */
+    int16_t target = f->speed_req_hz;
+    int32_t step = (int32_t)RAMP_HZ_PER_S * 65536 / 10000;
+    uint16_t th;
+
+    if (f->phase_ticks < FOC_ALIGN_TICKS)
+        f->phase_ticks++;
+    int aligning = f->phase_ticks < FOC_ALIGN_TICKS;
+
+    /* Open-loop ramp (scalar, start-up, open-loop FOC). */
+    if (!aligning) {
+        int32_t want = (int32_t)target << 16;
+        if (f->kind == FOC_SENSORLESS && !f->sensorless)
+            want = (int32_t)(target >= 0 ? MERGE_HZ + 5 : -MERGE_HZ - 5) << 16;
+        if (f->f_ol < want - step)
+            f->f_ol += step;
+        else if (f->f_ol > want + step)
+            f->f_ol -= step;
+        else
+            f->f_ol = want;
+        f->th_ol += (uint32_t)((f->f_ol >> 4) * 105);         /* Hz<<16 * 2^16 / 10^4 */
+    }
+    observer(f, ial, ibe);
+
+    if (f->kind == FOC_SCALAR) {
+        int16_t hz = (int16_t)(f->f_ol >> 16);
+        int32_t u = aligning ? U_BOOST : U_BOOST + (int32_t)(hz < 0 ? -hz : hz) * V_PER_HZ;
+        if (u > lim)
+            u = lim;
+        th = aligning ? 0 : (uint16_t)(f->th_ol >> 16);
+        f->ud = (int16_t)u;
+        f->uq = 0;
+        f->speed_hz = (int16_t)(f->f_ol >> 16);
+    } else {
+        if (aligning) {
+            th = 0;
+            f->id_ref = (int16_t)((int32_t)I_ALIGN * f->phase_ticks / FOC_ALIGN_TICKS);
+            f->iq_ref = 0;
+        } else if (f->kind == FOC_OPENLOOP || !f->sensorless) {
+            th = (uint16_t)(f->th_ol >> 16);
+            f->id_ref = 0;
+            f->iq_ref = f->f_ol >= 0 ? I_START : (int16_t)-I_START;
+            if (f->kind == FOC_SENSORLESS) {
+                int16_t hz = (int16_t)(f->f_ol >> 16);
+                int16_t est = (int16_t)(((int32_t)f->w_filt * 400) >> 15);
+                int16_t e = f->th_err < 0 ? (int16_t)-f->th_err : f->th_err;
+                if ((hz >= MERGE_HZ || hz <= -MERGE_HZ) && e < 8192)   /* 0.25 rad */
+                    f->locked++;
+                else
+                    f->locked = 0;
+                (void)est;
+                if (f->locked > 100) {
+                    f->sensorless = 1;
+                    f->blend = 0;
+                    f->th_off = (int16_t)((uint16_t)(f->th_ol >> 16) - (uint16_t)(f->th_est >> 16));
+                    f->pis.integ = (int32_t)f->iq_ref << 8;
+                }
+            }
+            f->speed_hz = (int16_t)(f->f_ol >> 16);
+        } else {
+            /* Blend from the ramp's angle to the observer's over 0.2 s. */
+            if (f->blend < 2048)
+                f->blend++;
+            th = (uint16_t)((uint16_t)(f->th_est >> 16) +
+                            (int16_t)(((int32_t)f->th_off * (2048 - f->blend)) >> 11));
+            f->id_ref = 0;
+            f->speed_hz = (int16_t)(((int32_t)f->w_filt * 400) >> 15);
+            /* Stall: speed estimate far below the observer's lower limit, or
+             * the back-EMF not on the delta axis, for 0.2 s. */
+            int16_t sp = f->speed_hz < 0 ? (int16_t)-f->speed_hz : f->speed_hz;
+            int16_t ed = f->speed_hz < 0 ? (int16_t)-f->ed : f->ed;
+            if (sp < MERGE_HZ / 3 || ed < VOLTS(0.3))
+                f->stall_ticks++;
+            else if (f->stall_ticks)
+                f->stall_ticks--;
+            if (f->stall_ticks > 2000)
+                f->stalled = 1;
+            if (++f->tick >= 10) {                          /* speed loop, 1 kHz */
+                f->tick = 0;
+                int32_t e = (int32_t)target - f->speed_hz;
+                if (e > 200)
+                    e = 200;
+                if (e < -200)
+                    e = -200;
+                f->pis.integ += KI_SPEED * e;
+                if (f->pis.integ > ((int32_t)IQ_MAX << 8))
+                    f->pis.integ = (int32_t)IQ_MAX << 8;
+                if (f->pis.integ < -((int32_t)IQ_MAX << 8))
+                    f->pis.integ = -((int32_t)IQ_MAX << 8);
+                int32_t iq = KP_SPEED * e + (f->pis.integ >> 8);
+                f->iq_ref = iq > IQ_MAX ? IQ_MAX : iq < -IQ_MAX ? (int16_t)-IQ_MAX : (int16_t)iq;
+            }
+        }
+        int16_t s = foc_sin(th), c = foc_cos(th);
+        f->id = sat16((((int32_t)ial * c) >> 15) + (((int32_t)ibe * s) >> 15));
+        f->iq = sat16((((int32_t)ibe * c) >> 15) - (((int32_t)ial * s) >> 15));
+        f->ud = pi_step(&f->pid, sat16((int32_t)f->id_ref - f->id), lim);
+        int16_t limq = (int16_t)isqrt32((uint32_t)((int32_t)lim * lim - (int32_t)f->ud * f->ud));
+        f->uq = pi_step(&f->piq, sat16((int32_t)f->iq_ref - f->iq), limq);
+    }
+    int16_t s = foc_sin(th), c = foc_cos(th);
+    f->ualpha = sat16((((int32_t)f->ud * c) >> 15) - (((int32_t)f->uq * s) >> 15));
+    f->ubeta = sat16((((int32_t)f->ud * s) >> 15) + (((int32_t)f->uq * c) >> 15));
+    foc_svm(f->ualpha, f->ubeta, f->udc, duty);
+}

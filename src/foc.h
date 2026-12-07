@@ -1,0 +1,58 @@
+/* Field-oriented control in fixed point (Q15 of the scales below). */
+#ifndef FOC_H
+#define FOC_H
+#include <stdint.h>
+
+/* Scales: Q15 1.0 = */
+#define FOC_I_SCALE     8.25            /* A (ADC full scale of the power stage) */
+#define FOC_U_SCALE     35.1029         /* V = 60.8 V / sqrt(3) */
+#define FOC_F_SCALE     400.0           /* Hz electrical */
+#define FOC_TS          0.0001          /* fast loop: 10 kHz */
+#define FOC_ALIGN_TICKS 3000            /* 0.3 s */
+
+enum foc_kind { FOC_SCALAR, FOC_OPENLOOP, FOC_SENSORLESS };
+
+typedef struct {
+    int32_t integ;                      /* Q30 */
+    int16_t kp, ki;                     /* Q15 (ki per tick) */
+} pi_t;
+
+typedef struct {
+    uint16_t kind;
+    int16_t speed_req_hz;               /* input: electrical Hz */
+    int16_t udc;                        /* input: DC-bus ADC result (0..32760) */
+    /* angle and frequency of the open-loop ramp */
+    uint32_t th_ol;                     /* 32-bit electrical angle */
+    int32_t f_ol;                       /* Hz << 16 */
+    /* current loops */
+    pi_t pid, piq;
+    int16_t id_ref, iq_ref;
+    int16_t id, iq, ud, uq;
+    /* observer: estimated frame angle, speed (Q15 of FOC_F_SCALE) */
+    uint32_t th_est;
+    int16_t w_est;
+    int32_t w_integ;                    /* tracking observer integrator, Q30 */
+    int16_t ig_hat, id_hat;             /* estimated currents (gamma, delta) */
+    pi_t peg, ped;                      /* BEMF estimators */
+    int16_t eg, ed;                     /* estimated BEMF (Q15 of U scale) */
+    int16_t w_filt;
+    uint16_t sensorless;                /* observer angle in use */
+    int16_t th_err;                     /* observer angle error, Q15 of 1 rad */
+    uint16_t locked;                    /* ticks with a small angle error */
+    uint16_t blend;                     /* open-loop to observer angle, 0..2048 */
+    int16_t th_off;                     /* ramp angle - observer angle at the switch */
+    uint16_t stall_ticks;
+    uint16_t stalled;                   /* output: the rotor isn't following */
+    /* speed loop */
+    pi_t pis;
+    uint16_t tick, phase_ticks;
+    int16_t speed_hz;                   /* output: estimated / ramp speed */
+    int16_t ualpha, ubeta;
+} foc_t;
+
+void foc_init(foc_t *f, uint16_t kind);
+void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3]);
+int16_t foc_sin(uint16_t th);
+int16_t foc_cos(uint16_t th);
+void foc_svm(int16_t ualpha, int16_t ubeta, int16_t udc, int16_t duty[3]);
+#endif
