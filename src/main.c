@@ -91,6 +91,8 @@ static uint32_t b_inc[BENCH_NF];                /* set up by the main loop */
 static int16_t step_buf[STEP_LEN];
 static volatile int16_t lat_min = 32767, lat_max, lat_last;
 static volatile int16_t ent_min = 32767, ent_max;    /* PWM counts from the trigger to the ISR entry */
+static volatile int16_t st_ref, st_cur;              /* ... to the end of bench_ref, of foc_current (max) */
+#define PWM_NOW() ((int16_t)((int16_t)DSC_REG16(PWMA_SM(0) + PWM_CNT) - TRIG_COUNT))
 static uint16_t calib_n;
 static uint16_t timer;                      /* fast-loop ticks in a state */
 static foc_t foc;
@@ -324,10 +326,18 @@ __attribute__((interrupt)) void __vec_30(void)
      * possible after the sampling (the latency TI's SPRACL1B measures);
      * protection and the rest follow. */
     int bench_on = state == ST_BENCH && bench_ref();
+    int16_t t1 = PWM_NOW();
     if (state == ST_ALIGN || state == ST_RUN || bench_on) {
         int16_t duty[3];
         foc_current(&foc, ia, ib, ic, duty);
+        int16_t t2 = PWM_NOW();
         pwm_duty(duty);
+        if (bench_on) {
+            if (t1 > st_ref)
+                st_ref = t1;
+            if (t2 > st_cur)
+                st_cur = t2;
+        }
     }
     t_ia = ia;
     t_ib = ib;
@@ -382,6 +392,7 @@ __attribute__((interrupt)) void __vec_30(void)
             lat_max = 0;
             ent_min = 32767;
             ent_max = 0;
+            st_ref = st_cur = 0;
             state = ST_BENCH;
             pwm_outputs(1);
         } else if (calib_n == 256) {
@@ -610,7 +621,8 @@ int main(void)
             bench_done = 0;
             printf("BENCH fs %ld pwm_half %d trigger %d latency_counts min %d max %d (100 MHz)\n",
                    (long)FS_HZ, PWM_HALF, TRIG_COUNT, lat_min, lat_max);
-            printf("BENCH isr entry counts min %d max %d\n", ent_min, ent_max);
+            printf("BENCH isr entry counts min %d max %d; max after bench_ref %d, after foc_current %d\n", ent_min, ent_max,
+                   st_ref, st_cur);
             for (uint16_t i = 0; i < bench_nf; i++)
                 printf("SFRA %u %ld %ld %ld %ld %ld\n", bench_hz[i], (long)b_len[i], (long)b_rs[i],
                        (long)b_rc[i], (long)b_ys[i], (long)b_yc[i]);

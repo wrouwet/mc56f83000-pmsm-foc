@@ -11,7 +11,8 @@ TOOLCHAIN ?= ../dsp56800ex-open-toolchain
 LLVM    ?= $(firstword $(wildcard $(abspath $(TOOLCHAIN)/bin)) $(abspath $(TOOLCHAIN)/../llvm-build/bin))
 PYTHON  ?= python3
 OPT     ?= -O2
-CC      := $(LLVM)/clang --target=dsc $(OPT) -g -ffreestanding -fno-builtin -I$(TOOLCHAIN)/include -Isrc $(CFLAGS)
+CORE    := $(TOOLCHAIN)/libs/core
+CC      := $(LLVM)/clang --target=dsc $(OPT) -g -ffreestanding -fno-builtin -I$(TOOLCHAIN)/include -I$(CORE)/include -Isrc $(CFLAGS)
 AS      := $(PYTHON) $(TOOLCHAIN)/tools/dsc-as
 PROBE   := $(PYTHON) $(TOOLCHAIN)/tools/dsc-probe
 
@@ -32,8 +33,17 @@ RUNTIME := $(addprefix $(TOOLCHAIN)/runtime/,$(shell $(MAKE) -s -C $(TOOLCHAIN)/
 $(RUNTIME):
 	$(MAKE) -C $(TOOLCHAIN)/runtime
 
-$(OUT).bin: $(ASMS) $(RUNTIME) | build
-	$(AS) -o $@ -l $(OUT).lst $(TOOLCHAIN)/runtime/crt0.asm $(ASMS) $(addprefix -L ,$(RUNTIME))
+# The DSP library's core (libs/core of the toolchain): its assembly
+# kernels and their C companions, linked only where referenced.
+CORE_C  := $(wildcard $(CORE)/src/c/*.c)
+CORE_S  := $(patsubst $(CORE)/src/c/%.c,build/core_%.s,$(CORE_C))
+
+build/core_%.s: $(CORE)/src/c/%.c | build
+	$(CC) -I$(CORE)/src/c -S $< -o $@
+
+$(OUT).bin: $(ASMS) $(CORE_S) $(RUNTIME) | build
+	$(AS) -o $@ -l $(OUT).lst $(TOOLCHAIN)/runtime/crt0.asm $(ASMS) \
+	    $(addprefix -L ,$(CORE)/src/asm/dsp_dsc.asm $(CORE_S) $(RUNTIME))
 
 build:
 	mkdir -p $@

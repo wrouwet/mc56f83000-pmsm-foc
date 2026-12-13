@@ -29,7 +29,7 @@ program can leave the gate-driver inputs in any state.
 ## Build and run
 
     git clone https://github.com/wrouwet/dsp56800ex-open-toolchain
-    (build it: see its README)
+    (build it: see its README; the demo also uses its libs/core)
     git clone https://github.com/wrouwet/mc56f83000-pmsm-foc
     cd mc56f83000-pmsm-foc
     make                   # TOOLCHAIN=... if it isn't next to this directory
@@ -129,15 +129,18 @@ step), 10 kHz PWM and sampling, through `tools/bench_report.py`:
 
 | | this demo (MC56F83789, 100 MHz, C) | TI F28379D (200 MHz, CPU + CLA + TMU, SPRACL1B) |
 |---|---|---|
-| latency, sampling to PWM update | 16.2-20.3 us | 0.96 us |
+| latency, sampling to PWM update | 14.6-17.7 us | 0.96 us |
 | current-loop bandwidth (90 degree phase lag) | 490 Hz | 5 kHz |
 | phase margin | 81 degrees | 65 degrees |
 | 0.5 A step | 1.5 ms rise, no overshoot | |
 
-TI's F280049C (100 MHz): 1.8 us latency. This demo updates the PWM only at
-the end of the whole fast loop and its current controllers are tuned to
-288 Hz for a supply without current limit, so it is far behind a loop built
-for latency.
+TI's F280049C (100 MHz): 1.8 us latency. The current path runs first in
+the fast loop with the assembly kernels of the toolchain's `libs/core`
+(Clarke, Park, PI, inverse Park, SVM), but the benchmark's PWM counter
+stamps show where the time still goes: the ISR starts 1.7-1.9 us after the
+trigger (the ADC scan), the register save, the benchmark's own reference
+generation and the C glue around the kernels take most of the rest. The
+current controllers are tuned to 288 Hz for a supply without current limit.
 
 Not done (compared with NXP's example): FreeMASTER, the encoder/position
 loop, motor parameter identification, field weakening, and speed-dependent

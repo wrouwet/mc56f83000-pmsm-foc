@@ -2,6 +2,7 @@
 #ifndef FOC_H
 #define FOC_H
 #include <stdint.h>
+#include "dsp.h"                    /* the toolchain's libs/core */
 
 /* Scales: Q15 1.0 = */
 #define FOC_I_SCALE     8.25            /* A (ADC full scale of the power stage) */
@@ -26,8 +27,10 @@ typedef struct {
     /* angle and frequency of the open-loop ramp */
     uint32_t th_ol;                     /* 32-bit electrical angle */
     int32_t f_ol;                       /* Hz << 16 */
-    /* current loops */
+    /* current loops (pid, piq: the C ones the observer's PIs share the
+     * type of; cpd, cpq: the library PIs the fast path uses) */
     pi_t pid, piq;
+    dsp_pi_t cpd, cpq;
     int16_t id_ref, iq_ref;
     int16_t id, iq, ud, uq;
     /* observer: estimated frame angle, speed (Q15 of FOC_F_SCALE) */

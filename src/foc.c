@@ -143,6 +143,8 @@ void foc_init(foc_t *f, uint16_t kind)
     f->th_ol = 0;
     f->f_ol = 0;
     pi_init(&f->pid, KP_D, KI_D);
+    f->cpd = (dsp_pi_t){KP_D, KI_D, 0, 0, 0, 0, 0};
+    f->cpq = (dsp_pi_t){KP_Q, KI_Q, 0, 0, 0, 0, 0};
     pi_init(&f->piq, KP_Q, KI_Q);
     pi_init(&f->peg, KP_OD, KI_OD);
     pi_init(&f->ped, KP_OQ, KI_OQ);
@@ -225,23 +227,44 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
     f->w_filt = (int16_t)(f->w_filt + ((f->w_est - f->w_filt) >> 5));
 }
 
+/* The current path with the library's assembly kernels (libs/core):
+ * Clarke, Park, the two PIs (dsp_pi: Q31 integrator, the same law as
+ * pi_step), inverse Park and SVM; the DC-bus scaling (kdc) stays in C. */
 void foc_current(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
 {
-    int16_t s = f->s, c = f->c;
-    f->ial = (int16_t)((2L * ia - ib - ic) * 10923 >> 15);     /* / 3 */
-    f->ibe = (int16_t)(((int32_t)ib - ic) * 18919 >> 15);      /* / sqrt 3 */
+    dsp_3ph_t i3 = {ia, ib, ic};
+    dsp_2ph_t iab, uab, m;
+    dsp_sincos_t sc = {f->s, f->c};
+    dsp_dq_t idq, udq;
+    dsp_3ph_t d3;
+    dsp_clarke_asm(&i3, &iab);
+    f->ial = iab.alpha;
+    f->ibe = iab.beta;
     f->ua_prev = f->ualpha;
     f->ub_prev = f->ubeta;
     if (f->kind != FOC_SCALAR) {
-        f->id = sat16((((int32_t)f->ial * c) >> 15) + (((int32_t)f->ibe * s) >> 15));
-        f->iq = sat16((((int32_t)f->ibe * c) >> 15) - (((int32_t)f->ial * s) >> 15));
-        f->ud = pi_step(&f->pid, sat16((int32_t)f->id_ref - f->id), f->lim);
+        dsp_park_asm(&iab, &sc, &idq);
+        f->id = idq.d;
+        f->iq = idq.q;
+        f->cpd.upper = f->lim;
+        f->cpd.lower = (int16_t)-f->lim;
+        f->ud = dsp_pi_asm(&f->cpd, sat16((int32_t)f->id_ref - f->id));
         int16_t limq = f->limq < f->lim ? f->limq : f->lim;
-        f->uq = pi_step(&f->piq, sat16((int32_t)f->iq_ref - f->iq), limq);
+        f->cpq.upper = limq;
+        f->cpq.lower = (int16_t)-limq;
+        f->uq = dsp_pi_asm(&f->cpq, sat16((int32_t)f->iq_ref - f->iq));
     }
-    f->ualpha = sat16((((int32_t)f->ud * c) >> 15) - (((int32_t)f->uq * s) >> 15));
-    f->ubeta = sat16((((int32_t)f->ud * s) >> 15) + (((int32_t)f->uq * c) >> 15));
-    foc_svm(f->ualpha, f->ubeta, f->kdc, duty);
+    udq.d = f->ud;
+    udq.q = f->uq;
+    dsp_park_inv_asm(&udq, &sc, &uab);
+    f->ualpha = uab.alpha;
+    f->ubeta = uab.beta;
+    m.alpha = sat16(((int32_t)uab.alpha * f->kdc) >> 12);       /* / Udc */
+    m.beta = sat16(((int32_t)uab.beta * f->kdc) >> 12);
+    dsp_svm_asm(&m, &d3);
+    duty[0] = d3.a;
+    duty[1] = d3.b;
+    duty[2] = d3.c;
 }
 
 void foc_update(foc_t *f)
