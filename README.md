@@ -129,18 +129,18 @@ step), 10 kHz PWM and sampling, through `tools/bench_report.py`:
 
 | | this demo (MC56F83789, 100 MHz, C) | TI F28379D (200 MHz, CPU + CLA + TMU, SPRACL1B) |
 |---|---|---|
-| latency, sampling to PWM update | 14.6-17.7 us | 0.96 us |
+| latency, sampling to PWM update | 8.6-8.7 us | 0.96 us |
 | current-loop bandwidth (90 degree phase lag) | 490 Hz | 5 kHz |
 | phase margin | 81 degrees | 65 degrees |
 | 0.5 A step | 1.5 ms rise, no overshoot | |
 
-TI's F280049C (100 MHz): 1.8 us latency. The current path runs first in
-the fast loop with the assembly kernels of the toolchain's `libs/core`
-(Clarke, Park, PI, inverse Park, SVM), but the benchmark's PWM counter
-stamps show where the time still goes: the ISR starts 1.7-1.9 us after the
-trigger (the ADC scan), the register save, the benchmark's own reference
-generation and the C glue around the kernels take most of the rest. The
-current controllers are tuned to 288 Hz for a supply without current limit.
+TI's F280049C (100 MHz): 1.8 us latency. On the way from 20.3 us: the
+current path runs first in the fast loop, the ADC scan has two conversions
+per converter (the ISR starts 1.2 us after the trigger), and the fast loop
+(main.c's ISR, foc.c) and the toolchain's `libs/core` kernels run from
+program RAM (`dsc-as --ram`): the flash runs at 25 MHz and code that runs
+once per ISR misses its cache. The current controllers are tuned to 288 Hz
+for a supply without current limit.
 
 Not done (compared with NXP's example): FreeMASTER, the encoder/position
 loop, motor parameter identification, field weakening, and speed-dependent

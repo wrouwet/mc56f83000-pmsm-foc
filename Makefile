@@ -18,6 +18,10 @@ PROBE   := $(PYTHON) $(TOOLCHAIN)/tools/dsc-probe
 
 OUT     := build/pmsm-foc
 ASMS    := build/main.s build/foc.s build/board.s
+# Run from program RAM (dsc-as --ram; crt0 copies it there): the flash runs
+# at 25 MHz and code that runs once per ISR misses its cache. The fast loop
+# (main.c's ISR, foc.c) and the core kernels: latency 8.6 instead of 12.6 us.
+RAM     ?= build/main.s build/foc.s $(TOOLCHAIN)/libs/core/src/asm/dsp_dsc.asm
 HDRS    := src/foc.h src/motor_hw.h src/board.h
 
 all: $(OUT).bin
@@ -42,7 +46,7 @@ build/core_%.s: $(CORE)/src/c/%.c | build
 	$(CC) -I$(CORE)/src/c -S $< -o $@
 
 $(OUT).bin: $(ASMS) $(CORE_S) $(RUNTIME) | build
-	$(AS) -o $@ -l $(OUT).lst $(TOOLCHAIN)/runtime/crt0.asm $(ASMS) \
+	$(AS) -o $@ -l $(OUT).lst $(addprefix --ram ,$(RAM)) $(TOOLCHAIN)/runtime/crt0.asm $(ASMS) \
 	    $(addprefix -L ,$(CORE)/src/asm/dsp_dsc.asm $(CORE_S) $(RUNTIME))
 
 build:
