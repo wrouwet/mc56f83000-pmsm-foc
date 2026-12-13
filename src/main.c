@@ -167,17 +167,18 @@ static void adc_init(void)
 {
     DSC_REG16(SIM_PCE2) |= PCE2_ADC;
     DSC_REG16(SIM_PCE0) |= PCE0_GPIOA_BIT | PCE0_GPIOB_BIT;
-    DSC_REG16(GPIOA_BASE + GPIO_PER) |= 0x0007;       /* ANA0 Ia, ANA1 Ic, ANA2 Udc */
+    DSC_REG16(GPIOA_BASE + GPIO_PER) |= 0x0007;       /* ANA0 Ia, ANA1 Ic (unused), ANA2 Udc */
     DSC_REG16(GPIOB_BASE + GPIO_PER) |= 0x000D;       /* ANB0 Ib, ANB2 Idc, ANB3 Ic */
     DSC_REG16(ADC_CTRL1) = 0x4000;                    /* STOP0 while configuring */
     DSC_REG16(ADC_CTRL2) = ADC_CTRL2_DIV4 | ADC_CTRL2_SIMULT | ADC_CTRL2_SYNC1;
-    /* Converter A: S0 ANA0 (Ia), S1 ANA1 (Ic), S2 ANA2 (Udc);
-     * converter B: S8 ANB0 (Ib), S9 ANB3 (Ic), S10 ANB0. */
-    DSC_REG16(ADC_CLIST1) = 0x2210;
+    /* Two conversions per converter, so the scan (and the fast loop's
+     * start) ends sooner: converter A S0 ANA0 (Ia), S1 ANA2 (Udc);
+     * converter B S8 ANB0 (Ib), S9 ANB3 (Ic). */
+    DSC_REG16(ADC_CLIST1) = 0x2220;
     DSC_REG16(ADC_CLIST2) = 0x2222;
     DSC_REG16(ADC_CLIST3) = 0x88B8;
     DSC_REG16(ADC_CLIST4) = 0x8888;
-    DSC_REG16(ADC_SDIS) = 0xF8F8;
+    DSC_REG16(ADC_SDIS) = 0xFCFC;
     DSC_REG16(ADC_SDIS2) = 0xFFFF;
     DSC_REG16(ADC_PWR) = ADC_PWR_UP;
     while (DSC_REG16(ADC_PWR) & ADC_PWR_PSTS)
@@ -301,9 +302,9 @@ __attribute__((interrupt)) void __vec_30(void)
             ent_max = ent;
     }
     int16_t ra = (int16_t)DSC_REG16(ADC_RSLT(0));
-    int16_t rc = (int16_t)DSC_REG16(ADC_RSLT(1));
+    int16_t udc = (int16_t)DSC_REG16(ADC_RSLT(1));
     int16_t rb = (int16_t)DSC_REG16(ADC_RSLT(8));
-    int16_t udc = (int16_t)DSC_REG16(ADC_RSLT(2));
+    int16_t rc = (int16_t)DSC_REG16(ADC_RSLT(9));
     DSC_REG16(ADC_STAT) = ADC_STAT_EOSI0;
     isr_count++;
     t_udc = udc;
