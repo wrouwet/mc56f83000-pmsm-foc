@@ -217,9 +217,10 @@ static int16_t abs16(int16_t x)
     return x < 0 ? (int16_t)-x : x;
 }
 
-/* The benchmark (command b), in two halves around the current loop:
- * bench_ref sets this tick's d reference (returns 0 when the benchmark has
- * just ended), bench_meas takes the DFT sums. */
+/* The benchmark (command b), after the current loop: bench_meas takes the
+ * DFT sums of this tick (the reference applied and the current measured),
+ * then bench_ref sets the next tick's d reference (returns 0 when the
+ * benchmark has just ended). */
 static int16_t b_r, b_sn, b_cs = 32767;
 
 __attribute__((noinline)) static int bench_ref(void)
@@ -326,7 +327,9 @@ __attribute__((interrupt)) void __vec_30(void)
     /* The current loop first, so the PWM gets its duties as early as
      * possible after the sampling (the latency TI's SPRACL1B measures);
      * protection and the rest follow. */
-    int bench_on = state == ST_BENCH && bench_ref();
+    /* The benchmark's reference for this tick was set at the end of the
+     * previous one (bench_ref), so it adds nothing here. */
+    int bench_on = state == ST_BENCH;
     int16_t t1 = PWM_NOW();
     if (state == ST_ALIGN || state == ST_RUN || bench_on) {
         int16_t duty[3];
@@ -420,8 +423,8 @@ __attribute__((interrupt)) void __vec_30(void)
         break;
     }
     case ST_BENCH:
-        if (bench_on)
-            bench_meas(udc);
+        bench_meas(udc);
+        bench_ref();                    /* the next tick's reference (or the end) */
         break;
     default:
         break;
