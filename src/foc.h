@@ -55,10 +55,21 @@ typedef struct {
     uint16_t tick, phase_ticks;
     int16_t speed_hz;                   /* output: estimated / ramp speed */
     int16_t ualpha, ubeta;
+    /* set by foc_update for the next foc_current */
+    int16_t lim;                        /* voltage limit, 0.9 Udc / sqrt 3 */
+    int16_t s, c;                       /* sin, cos of the angle predicted for the next sample */
+    /* kept from foc_current for foc_update */
+    int16_t ial, ibe;                   /* alpha-beta currents of this sample */
+    int16_t ua_prev, ub_prev;           /* voltage applied over the period just ended */
 } foc_t;
 
 void foc_init(foc_t *f, uint16_t kind);
-void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3]);
+/* The fast loop in two halves: foc_current right after the ADC (Clarke, Park
+ * with the predicted angle, the current PIs, inverse Park, SVM: the duties
+ * for the PWM), foc_update after the PWM is written (observer, angle and
+ * speed, the slow quantities, the angle for the next sample). */
+void foc_current(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3]);
+void foc_update(foc_t *f);
 int16_t foc_sin(uint16_t th);
 int16_t foc_cos(uint16_t th);
 void foc_svm(int16_t ualpha, int16_t ubeta, int32_t kdc, int16_t duty[3]);

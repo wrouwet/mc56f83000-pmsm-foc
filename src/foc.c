@@ -164,6 +164,10 @@ void foc_init(foc_t *f, uint16_t kind)
     f->phase_ticks = 0;
     f->speed_hz = 0;
     f->ualpha = f->ubeta = 0;
+    f->ua_prev = f->ub_prev = 0;
+    f->lim = 0;                         /* until the first foc_update */
+    f->s = 0;
+    f->c = 32767;
 }
 
 /* Back-EMF observer in the estimated frame and tracking observer. ia, ib
@@ -174,8 +178,8 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
     int16_t s = foc_sin(th), c = foc_cos(th);
     int16_t ig = sat16((((int32_t)ial * c) >> 15) + (((int32_t)ibe * s) >> 15));
     int16_t idl = sat16((((int32_t)ibe * c) >> 15) - (((int32_t)ial * s) >> 15));
-    int16_t ug = sat16((((int32_t)f->ualpha * c) >> 15) + (((int32_t)f->ubeta * s) >> 15));
-    int16_t udl = sat16((((int32_t)f->ubeta * c) >> 15) - (((int32_t)f->ualpha * s) >> 15));
+    int16_t ug = sat16((((int32_t)f->ua_prev * c) >> 15) + (((int32_t)f->ub_prev * s) >> 15));
+    int16_t udl = sat16((((int32_t)f->ub_prev * c) >> 15) - (((int32_t)f->ua_prev * s) >> 15));
     /* BEMF estimates: PI on the model's current error. */
     f->eg = pi_step(&f->peg, sat16((int32_t)f->ig_hat - ig), 32000);
     f->ed = pi_step(&f->ped, sat16((int32_t)f->id_hat - idl), 32000);
@@ -216,15 +220,32 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
     f->w_filt = (int16_t)(f->w_filt + ((f->w_est - f->w_filt) >> 5));
 }
 
-void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
+void foc_current(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
+{
+    int16_t s = f->s, c = f->c;
+    f->ial = (int16_t)((2L * ia - ib - ic) * 10923 >> 15);     /* / 3 */
+    f->ibe = (int16_t)(((int32_t)ib - ic) * 18919 >> 15);      /* / sqrt 3 */
+    f->ua_prev = f->ualpha;
+    f->ub_prev = f->ubeta;
+    if (f->kind != FOC_SCALAR) {
+        f->id = sat16((((int32_t)f->ial * c) >> 15) + (((int32_t)f->ibe * s) >> 15));
+        f->iq = sat16((((int32_t)f->ibe * c) >> 15) - (((int32_t)f->ial * s) >> 15));
+        f->ud = pi_step(&f->pid, sat16((int32_t)f->id_ref - f->id), f->lim);
+        int16_t limq = f->limq < f->lim ? f->limq : f->lim;
+        f->uq = pi_step(&f->piq, sat16((int32_t)f->iq_ref - f->iq), limq);
+    }
+    f->ualpha = sat16((((int32_t)f->ud * c) >> 15) - (((int32_t)f->uq * s) >> 15));
+    f->ubeta = sat16((((int32_t)f->ud * s) >> 15) + (((int32_t)f->uq * c) >> 15));
+    foc_svm(f->ualpha, f->ubeta, f->kdc, duty);
+}
+
+void foc_update(foc_t *f)
 {
     int16_t lim = (int16_t)(((int32_t)f->udc * 29491) >> 15);    /* 0.9 Udc / sqrt 3 */
-    int16_t ial = (int16_t)((2L * ia - ib - ic) * 10923 >> 15);   /* / 3 */
-    int16_t ibe = (int16_t)(((int32_t)ib - ic) * 18919 >> 15);    /* / sqrt 3 */
     int16_t target = f->speed_req_hz;
     int32_t step = (int32_t)RAMP_HZ_PER_S * 65536 / 10000;
-    uint16_t th;
-    int16_t s, c;
+    uint16_t th, dth = 0;                                       /* this sample's angle, one tick of it */
+    f->lim = lim;
 
     /* Slowly changing quantities, once per ms each, on different ticks
      * (a software division costs over 1000 cycles):
@@ -268,21 +289,14 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
             f->f_ol = want;
         f->th_ol += (uint32_t)((f->f_ol >> 4) * 105);         /* Hz<<16 * 2^16 / 10^4 */
     }
+    uint16_t dth_ol = aligning ? 0 : (uint16_t)(((f->f_ol >> 4) * 105) >> 16);
     if (f->kind == FOC_BENCH) {
-        th = 0;
-        s = 0;
-        c = 32767;
-        f->id = ial;
-        f->iq = ibe;
-        f->ud = pi_step(&f->pid, sat16((int32_t)f->id_ref - f->id), lim);
-        int16_t limq = f->limq < lim ? f->limq : lim;
-        f->uq = pi_step(&f->piq, sat16((int32_t)f->iq_ref - f->iq), limq);
-        f->ualpha = f->ud;
-        f->ubeta = f->uq;
-        foc_svm(f->ualpha, f->ubeta, f->kdc, duty);
+        f->s = 0;                                               /* angle 0 */
+        f->c = 32767;
         return;
     }
-    observer(f, ial, ibe);
+    observer(f, f->ial, f->ibe);
+    uint16_t dth_obs = (uint16_t)(((int32_t)f->w_est * TH_PER_W) >> 16);
 
     if (f->kind == FOC_SCALAR) {
         int16_t hz = (int16_t)(f->f_ol >> 16);
@@ -290,11 +304,10 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
         if (u > lim)
             u = lim;
         th = aligning ? 0 : (uint16_t)(f->th_ol >> 16);
+        dth = dth_ol;
         f->ud = (int16_t)u;
         f->uq = 0;
         f->speed_hz = (int16_t)(f->f_ol >> 16);
-        s = foc_sin(th);
-        c = foc_cos(th);
     } else {
         if (aligning) {
             th = 0;
@@ -302,17 +315,16 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
             f->iq_ref = 0;
         } else if (f->kind == FOC_OPENLOOP || !f->sensorless) {
             th = (uint16_t)(f->th_ol >> 16);
+            dth = dth_ol;
             f->id_ref = 0;
             f->iq_ref = f->f_ol >= 0 ? I_START : (int16_t)-I_START;
             if (f->kind == FOC_SENSORLESS) {
                 int16_t hz = (int16_t)(f->f_ol >> 16);
-                int16_t est = (int16_t)(((int32_t)f->w_filt * 400) >> 15);
                 int16_t e = f->th_err < 0 ? (int16_t)-f->th_err : f->th_err;
                 if ((hz >= MERGE_HZ || hz <= -MERGE_HZ) && e < 8192)   /* 0.25 rad */
                     f->locked++;
                 else
                     f->locked = 0;
-                (void)est;
                 if (f->locked > 100) {
                     f->sensorless = 1;
                     f->blend = 0;
@@ -327,6 +339,7 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
                 f->blend++;
             th = (uint16_t)((uint16_t)(f->th_est >> 16) +
                             (int16_t)(((int32_t)f->th_off * (2048 - f->blend)) >> 11));
+            dth = dth_obs;
             f->id_ref = 0;
             f->speed_hz = (int16_t)(((int32_t)f->w_filt * 400) >> 15);
             /* Stall: speed estimate far below the observer's lower limit, or
@@ -355,15 +368,11 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
                 f->iq_ref = iq > IQ_MAX ? IQ_MAX : iq < -IQ_MAX ? (int16_t)-IQ_MAX : (int16_t)iq;
             }
         }
-        s = foc_sin(th);
-        c = foc_cos(th);
-        f->id = sat16((((int32_t)ial * c) >> 15) + (((int32_t)ibe * s) >> 15));
-        f->iq = sat16((((int32_t)ibe * c) >> 15) - (((int32_t)ial * s) >> 15));
-        f->ud = pi_step(&f->pid, sat16((int32_t)f->id_ref - f->id), lim);
-        int16_t limq = f->limq < lim ? f->limq : lim;
-        f->uq = pi_step(&f->piq, sat16((int32_t)f->iq_ref - f->iq), limq);
     }
-    f->ualpha = sat16((((int32_t)f->ud * c) >> 15) - (((int32_t)f->uq * s) >> 15));
-    f->ubeta = sat16((((int32_t)f->ud * s) >> 15) + (((int32_t)f->uq * c) >> 15));
-    foc_svm(f->ualpha, f->ubeta, f->kdc, duty);
+    /* The next sample comes one tick later: its angle is this one plus a
+     * tick's worth (the old fast loop computed the angle in the same tick
+     * as it used it). */
+    th = (uint16_t)(th + dth);
+    f->s = foc_sin(th);
+    f->c = foc_cos(th);
 }

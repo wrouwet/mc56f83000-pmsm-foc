@@ -90,6 +90,7 @@ static uint32_t b_inc[BENCH_NF];                /* set up by the main loop */
 #define STEP_LEN        72
 static int16_t step_buf[STEP_LEN];
 static volatile int16_t lat_min = 32767, lat_max, lat_last;
+static volatile int16_t ent_min = 32767, ent_max;    /* PWM counts from the trigger to the ISR entry */
 static uint16_t calib_n;
 static uint16_t timer;                      /* fast-loop ticks in a state */
 static foc_t foc;
@@ -213,10 +214,15 @@ static int16_t abs16(int16_t x)
     return x < 0 ? (int16_t)-x : x;
 }
 
-/* One fast-loop tick of the benchmark (command b). */
-__attribute__((noinline)) static void bench_tick(int16_t ia, int16_t ib, int16_t ic, int16_t udc)
+/* The benchmark (command b), in two halves around the current loop:
+ * bench_ref sets this tick's d reference (returns 0 when the benchmark has
+ * just ended), bench_meas takes the DFT sums. */
+static int16_t b_r, b_sn, b_cs = 32767;
+
+__attribute__((noinline)) static int bench_ref(void)
 {
-    int16_t duty[3], r = 0, sn = 0, cs = 32767;
+    b_r = b_sn = 0;
+    b_cs = 32767;
     bench_ticks++;
     if (bench_phase == 1) {                     /* align: ramp the d bias, hold */
         foc.id_ref = (int16_t)(bench_ticks < FS_HZ / 4 ? (int32_t)BENCH_BIAS * bench_ticks / (FS_HZ / 4)
@@ -236,10 +242,10 @@ __attribute__((noinline)) static void bench_tick(int16_t ia, int16_t ib, int16_t
             b_rs[bench_fi] = b_rc[bench_fi] = b_ys[bench_fi] = b_yc[bench_fi] = 0;
         }
         uint16_t th = (uint16_t)(bench_ph >> 16);
-        sn = foc_sin(th);
-        cs = foc_cos(th);
-        r = (int16_t)(((int32_t)BENCH_AMP * sn) >> 15);
-        foc.id_ref = BENCH_BIAS + r;
+        b_sn = foc_sin(th);
+        b_cs = foc_cos(th);
+        b_r = (int16_t)(((int32_t)BENCH_AMP * b_sn) >> 15);
+        foc.id_ref = BENCH_BIAS + b_r;
         bench_ph += bench_inc;
     } else if (bench_phase == 4) {              /* step */
         if (bench_ticks > FS_HZ / 20 + STEP_PRE)
@@ -252,21 +258,25 @@ __attribute__((noinline)) static void bench_tick(int16_t ia, int16_t ib, int16_t
             state = ST_STOP;
             bench_req = 0;
             bench_done = 1;
-            return;
+            return 0;
         }
     }
+    return 1;
+}
+
+__attribute__((noinline)) static void bench_meas(int16_t udc)
+{
     foc.udc = udc;
-    foc_fast(&foc, ia, ib, ic, duty);
-    pwm_duty(duty);
+    foc_update(&foc);
     if (bench_phase == 2 && bench_ticks > FS_HZ / 50) {
         /* After 20 ms to settle: DFT sums of the reference set in this
          * tick and the current measured in it (which the earlier
          * references produced), so the loop's delay is in the phase. */
         int16_t y = (int16_t)(foc.id - BENCH_BIAS);
-        b_rs[bench_fi] += ((int32_t)r * sn) >> 12;
-        b_rc[bench_fi] += ((int32_t)r * cs) >> 12;
-        b_ys[bench_fi] += ((int32_t)y * sn) >> 12;
-        b_yc[bench_fi] += ((int32_t)y * cs) >> 12;
+        b_rs[bench_fi] += ((int32_t)b_r * b_sn) >> 12;
+        b_rc[bench_fi] += ((int32_t)b_r * b_cs) >> 12;
+        b_ys[bench_fi] += ((int32_t)y * b_sn) >> 12;
+        b_yc[bench_fi] += ((int32_t)y * b_cs) >> 12;
         if (++bench_n >= bench_len) {
             bench_ticks = 0;
             if (++bench_fi >= bench_nf) {
@@ -280,7 +290,14 @@ __attribute__((noinline)) static void bench_tick(int16_t ia, int16_t ib, int16_t
 /* Fast loop: ADC end of scan, 10 kHz. */
 __attribute__((interrupt)) void __vec_30(void)
 {
+    int16_t ent = (int16_t)((int16_t)DSC_REG16(PWMA_SM(0) + PWM_CNT) - TRIG_COUNT);
     uint32_t t0 = cycles();
+    if (state == ST_BENCH) {
+        if (ent < ent_min)
+            ent_min = ent;
+        if (ent > ent_max)
+            ent_max = ent;
+    }
     int16_t ra = (int16_t)DSC_REG16(ADC_RSLT(0));
     int16_t rc = (int16_t)DSC_REG16(ADC_RSLT(1));
     int16_t rb = (int16_t)DSC_REG16(ADC_RSLT(8));
@@ -302,6 +319,16 @@ __attribute__((interrupt)) void __vec_30(void)
     int16_t ia = (int16_t)(ra - (off_a >> 8));
     int16_t ib = (int16_t)(rb - (off_b >> 8));
     int16_t ic = (int16_t)(rc - (off_c >> 8));
+
+    /* The current loop first, so the PWM gets its duties as early as
+     * possible after the sampling (the latency TI's SPRACL1B measures);
+     * protection and the rest follow. */
+    int bench_on = state == ST_BENCH && bench_ref();
+    if (state == ST_ALIGN || state == ST_RUN || bench_on) {
+        int16_t duty[3];
+        foc_current(&foc, ia, ib, ic, duty);
+        pwm_duty(duty);
+    }
     t_ia = ia;
     t_ib = ib;
     t_ic = ic;
@@ -353,6 +380,8 @@ __attribute__((interrupt)) void __vec_30(void)
             bench_ticks = 0;
             lat_min = 32767;
             lat_max = 0;
+            ent_min = 32767;
+            ent_max = 0;
             state = ST_BENCH;
             pwm_outputs(1);
         } else if (calib_n == 256) {
@@ -365,11 +394,9 @@ __attribute__((interrupt)) void __vec_30(void)
         break;
     case ST_ALIGN:
     case ST_RUN: {
-        int16_t duty[3];
         foc.speed_req_hz = speed_req_hz;
         foc.udc = udc;
-        foc_fast(&foc, ia, ib, ic, duty);
-        pwm_duty(duty);
+        foc_update(&foc);
         if (state == ST_ALIGN && ++timer >= FOC_ALIGN_TICKS)
             state = ST_RUN;
         t_speed = foc.speed_hz;
@@ -381,7 +408,8 @@ __attribute__((interrupt)) void __vec_30(void)
         break;
     }
     case ST_BENCH:
-        bench_tick(ia, ib, ic, udc);
+        if (bench_on)
+            bench_meas(udc);
         break;
     default:
         break;
@@ -582,6 +610,7 @@ int main(void)
             bench_done = 0;
             printf("BENCH fs %ld pwm_half %d trigger %d latency_counts min %d max %d (100 MHz)\n",
                    (long)FS_HZ, PWM_HALF, TRIG_COUNT, lat_min, lat_max);
+            printf("BENCH isr entry counts min %d max %d\n", ent_min, ent_max);
             for (uint16_t i = 0; i < bench_nf; i++)
                 printf("SFRA %u %ld %ld %ld %ld %ld\n", bench_hz[i], (long)b_len[i], (long)b_rs[i],
                        (long)b_rc[i], (long)b_ys[i], (long)b_yc[i]);
