@@ -48,6 +48,11 @@
 #define U_BOOST         VOLTS(1.0)
 #define V_PER_HZ        VOLTS(0.12)
 #define IQ_MAX          AMPS(2.0)
+/* Braking (regenerative) current limit: the 24 V adapter can't take energy
+ * back, so hard braking pumps up the DC bus, the adapter drops out and the
+ * bus collapses (the undervoltage faults at the 120 -> 40 Hz demo step).
+ * Decelerations are left mostly to friction and the load. */
+#define IQ_REGEN        AMPS(0.3)
 /* Speed PI on the error in Hz (electrical): iq (Q15 of FOC_I_SCALE) per
  * Hz, and the integral's step per ms in 1/256 of that. */
 #define KP_SPEED        ((int32_t)(0.01 / FOC_I_SCALE * 32768))      /* 0.01 A/Hz */
@@ -359,13 +364,16 @@ void foc_update(foc_t *f)
                     e = 200;
                 if (e < -200)
                     e = -200;
+                /* Motoring up to IQ_MAX, braking up to IQ_REGEN. */
+                int32_t hi = f->speed_hz >= 0 ? IQ_MAX : IQ_REGEN;
+                int32_t lo = f->speed_hz >= 0 ? -IQ_REGEN : -IQ_MAX;
                 f->pis.integ += KI_SPEED * e;
-                if (f->pis.integ > ((int32_t)IQ_MAX << 8))
-                    f->pis.integ = (int32_t)IQ_MAX << 8;
-                if (f->pis.integ < -((int32_t)IQ_MAX << 8))
-                    f->pis.integ = -((int32_t)IQ_MAX << 8);
+                if (f->pis.integ > (hi << 8))
+                    f->pis.integ = hi << 8;
+                if (f->pis.integ < (lo << 8))
+                    f->pis.integ = lo << 8;
                 int32_t iq = KP_SPEED * e + (f->pis.integ >> 8);
-                f->iq_ref = iq > IQ_MAX ? IQ_MAX : iq < -IQ_MAX ? (int16_t)-IQ_MAX : (int16_t)iq;
+                f->iq_ref = (int16_t)(iq > hi ? hi : iq < lo ? lo : iq);
             }
         }
     }
