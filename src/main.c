@@ -28,6 +28,9 @@ static const struct { int16_t hz; uint16_t ticks; } demo[] = {
     {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
 };
 #define N_DEMO (sizeof demo / sizeof demo[0])
+#ifndef DEMO_AUTOSTART
+#define DEMO_AUTOSTART 1        /* make CFLAGS=-DDEMO_AUTOSTART=0: outputs stay off at boot */
+#endif
 
 /* ---- Motor: Linix 45ZWN24-40 ---- */
 #define POLE_PAIRS      2
@@ -45,7 +48,7 @@ static const struct { int16_t hz; uint16_t ticks; } demo[] = {
 #define AMPS(a)         Q15((a) / I_MAX_A)
 #define VOLTS_DCB(v)    ((int16_t)((v) / U_DCB_MAX_V * 32760.0))
 
-enum state { ST_STOP, ST_CALIB, ST_ALIGN, ST_RUN, ST_FAULT };
+enum state { ST_STOP, ST_CALIB, ST_ALIGN, ST_RUN, ST_FAULT, ST_BENCH };
 enum mode { MODE_SCALAR, MODE_FOC_OPENLOOP, MODE_FOC_SENSORLESS, N_MODES };
 static const char *const mode_name[] = {"scalar V/f", "current FOC, open-loop angle",
                                         "sensorless speed FOC"};
@@ -62,12 +65,42 @@ static volatile uint32_t isr_count;
 static volatile uint16_t isr_cycles, isr_cycles_max;
 
 static int32_t off_a, off_b, off_c;         /* current offsets (raw << 8 sums) */
+
+/* ---- Benchmark (command b): the metrics of TI's SPRACL1B ----
+ * Latency: PWM counter right after the new duty is written, counted from
+ * the ADC trigger (the sampling instant). Current-loop frequency response:
+ * at standstill, rotor aligned by a d-axis bias current, a sine on the
+ * d-axis current reference; single-bin DFT sums of the reference and the
+ * measured current per frequency (the host computes gain and phase).
+ * Step: a d-axis current step, recorded sample by sample. */
+#define FS_HZ           10000L              /* current-loop sampling rate */
+#define BENCH_BIAS      AMPS(0.6)
+#define BENCH_AMP       AMPS(0.3)
+#define BENCH_STEP      AMPS(0.5)
+#define TRIG_COUNT      (-PWM_HALF + 20)    /* PWM counter at the ADC trigger */
+static const uint16_t bench_hz[] = {50, 100, 150, 200, 300, 400, 500, 700, 1000, 1300, 1600,
+                                    2000, 2500, 3000, 3500, 4000, 4500, 5500, 6500, 7500, 8500, 9500};
+#define BENCH_NF (sizeof bench_hz / sizeof bench_hz[0])
+static volatile uint16_t bench_req, bench_done, bench_phase, bench_fi, bench_nf;
+static uint32_t bench_ph, bench_inc;
+static int32_t bench_n, bench_len, bench_ticks;
+static int32_t b_rs[BENCH_NF], b_rc[BENCH_NF], b_ys[BENCH_NF], b_yc[BENCH_NF], b_len[BENCH_NF];
+static uint32_t b_inc[BENCH_NF];                /* set up by the main loop */
+#define STEP_PRE        8
+#define STEP_LEN        72
+static int16_t step_buf[STEP_LEN];
+static volatile int16_t lat_min = 32767, lat_max, lat_last;
 static uint16_t calib_n;
 static uint16_t timer;                      /* fast-loop ticks in a state */
 static foc_t foc;
 
 /* Telemetry, written by the fast loop. */
 static volatile int16_t t_udc, t_ia, t_ib, t_ic, t_ipk, t_speed, t_obs, t_ed, t_iq;
+/* Undervoltage diagnostics: lowest Udc while the outputs run (since the
+ * last status line), dips shorter than UV_SAMPLES, the current dip. */
+#define UV_SAMPLES      5
+static volatile int16_t t_udc_min = 32767;
+static volatile uint16_t uv_glitch, uv_run;
 
 static void pwm_outputs(int on)
 {
@@ -83,6 +116,13 @@ static void pwm_duty(const int16_t d[3])
         DSC_REG16(PWMA_SM(k) + PWM_VAL3) = (uint16_t)h;
     }
     DSC_REG16(PWMA_MCTRL) = PWM_MCTRL_RUN | PWM_MCTRL_LDOK;
+    /* Latency as TI measures it: PWM counter right after the update. */
+    int16_t l = (int16_t)((int16_t)DSC_REG16(PWMA_SM(0) + PWM_CNT) - TRIG_COUNT);
+    lat_last = l;
+    if (l < lat_min)
+        lat_min = l;
+    if (l > lat_max)
+        lat_max = l;
 }
 
 static void pwm_init(void)
@@ -173,6 +213,70 @@ static int16_t abs16(int16_t x)
     return x < 0 ? (int16_t)-x : x;
 }
 
+/* One fast-loop tick of the benchmark (command b). */
+__attribute__((noinline)) static void bench_tick(int16_t ia, int16_t ib, int16_t ic, int16_t udc)
+{
+    int16_t duty[3], r = 0, sn = 0, cs = 32767;
+    bench_ticks++;
+    if (bench_phase == 1) {                     /* align: ramp the d bias, hold */
+        foc.id_ref = (int16_t)(bench_ticks < FS_HZ / 4 ? (int32_t)BENCH_BIAS * bench_ticks / (FS_HZ / 4)
+                                                       : BENCH_BIAS);
+        if (bench_ticks >= FS_HZ / 2) {
+            bench_phase = 2;
+            bench_fi = 0;
+            bench_ticks = 0;
+        }
+    }
+    if (bench_phase == 2) {                     /* sweep */
+        if (bench_ticks == 1) {
+            bench_inc = b_inc[bench_fi];
+            bench_ph = 0;
+            bench_len = b_len[bench_fi];
+            bench_n = 0;
+            b_rs[bench_fi] = b_rc[bench_fi] = b_ys[bench_fi] = b_yc[bench_fi] = 0;
+        }
+        uint16_t th = (uint16_t)(bench_ph >> 16);
+        sn = foc_sin(th);
+        cs = foc_cos(th);
+        r = (int16_t)(((int32_t)BENCH_AMP * sn) >> 15);
+        foc.id_ref = BENCH_BIAS + r;
+        bench_ph += bench_inc;
+    } else if (bench_phase == 4) {              /* step */
+        if (bench_ticks > FS_HZ / 20 + STEP_PRE)
+            foc.id_ref = BENCH_BIAS + BENCH_STEP;
+        if (bench_ticks > FS_HZ / 20 && bench_ticks <= FS_HZ / 20 + STEP_LEN)
+            step_buf[bench_ticks - FS_HZ / 20 - 1] = foc.id;
+        if (bench_ticks > FS_HZ / 20 + STEP_LEN + FS_HZ / 20) {
+            bench_phase = 5;
+            pwm_outputs(0);
+            state = ST_STOP;
+            bench_req = 0;
+            bench_done = 1;
+            return;
+        }
+    }
+    foc.udc = udc;
+    foc_fast(&foc, ia, ib, ic, duty);
+    pwm_duty(duty);
+    if (bench_phase == 2 && bench_ticks > FS_HZ / 50) {
+        /* After 20 ms to settle: DFT sums of the reference set in this
+         * tick and the current measured in it (which the earlier
+         * references produced), so the loop's delay is in the phase. */
+        int16_t y = (int16_t)(foc.id - BENCH_BIAS);
+        b_rs[bench_fi] += ((int32_t)r * sn) >> 12;
+        b_rc[bench_fi] += ((int32_t)r * cs) >> 12;
+        b_ys[bench_fi] += ((int32_t)y * sn) >> 12;
+        b_yc[bench_fi] += ((int32_t)y * cs) >> 12;
+        if (++bench_n >= bench_len) {
+            bench_ticks = 0;
+            if (++bench_fi >= bench_nf) {
+                bench_phase = 4;
+                foc.id_ref = BENCH_BIAS;
+            }
+        }
+    }
+}
+
 /* Fast loop: ADC end of scan, 10 kHz. */
 __attribute__((interrupt)) void __vec_30(void)
 {
@@ -209,14 +313,24 @@ __attribute__((interrupt)) void __vec_30(void)
     if (pk > t_ipk)
         t_ipk = pk;
 
-    if (state == ST_ALIGN || state == ST_RUN) {
+    if (state == ST_ALIGN || state == ST_RUN || state == ST_BENCH) {
+        if (udc < t_udc_min)
+            t_udc_min = udc;
         if (pk > AMPS(I_TRIP_A))
             fault(F_OVERCURRENT);
-        else if (udc < VOLTS_DCB(U_DCB_MIN_V))
-            fault(F_UNDERVOLT);
-        else if (udc > VOLTS_DCB(U_DCB_MAX_TRIP))
+        else if (udc < VOLTS_DCB(U_DCB_MIN_V)) {
+            /* A real undervoltage lasts: UV_SAMPLES in a row trip, shorter
+             * dips are counted (status line) but don't stop the motor. */
+            if (++uv_run >= UV_SAMPLES)
+                fault(F_UNDERVOLT);
+        } else if (udc > VOLTS_DCB(U_DCB_MAX_TRIP))
             fault(F_OVERVOLT);
-    }
+        if (udc >= VOLTS_DCB(U_DCB_MIN_V) && uv_run) {
+            uv_glitch++;
+            uv_run = 0;
+        }
+    } else
+        uv_run = 0;
 
     switch (state) {
     case ST_STOP:
@@ -232,7 +346,16 @@ __attribute__((interrupt)) void __vec_30(void)
         off_a += ra;
         off_b += rb;
         off_c += rc;
-        if (++calib_n == 256) {
+        if (++calib_n == 256 && bench_req) {
+            foc_init(&foc, FOC_BENCH);
+            foc.id_ref = foc.iq_ref = 0;
+            bench_phase = 1;
+            bench_ticks = 0;
+            lat_min = 32767;
+            lat_max = 0;
+            state = ST_BENCH;
+            pwm_outputs(1);
+        } else if (calib_n == 256) {
             foc_init(&foc, mode == MODE_SCALAR ? FOC_SCALAR
                          : mode == MODE_FOC_OPENLOOP ? FOC_OPENLOOP : FOC_SENSORLESS);
             timer = 0;
@@ -257,6 +380,9 @@ __attribute__((interrupt)) void __vec_30(void)
         t_iq = foc.iq;
         break;
     }
+    case ST_BENCH:
+        bench_tick(ia, ib, ic, udc);
+        break;
     default:
         break;
     }
@@ -299,7 +425,7 @@ static void print_scaled(int16_t x, int16_t scale100)
 
 static void status(void)
 {
-    static const char *const sname[] = {"STOP", "CALIB", "ALIGN", "RUN", "FAULT"};
+    static const char *const sname[] = {"STOP", "CALIB", "ALIGN", "RUN", "FAULT", "BENCH"};
     printf("%s %s | Udc ", sname[state], mode_name[mode]);
     print_scaled(t_udc, (int16_t)(U_DCB_MAX_V * 100 * 32768.0 / 32760.0));
     printf(" V | req %d Hz el | est %d Hz el | Ipk ", speed_req_hz, t_speed);
@@ -312,8 +438,15 @@ static void status(void)
     print_scaled(t_iq, (int16_t)(I_MAX_A * 100));
     printf(" | observer %d Hz, BEMF ", t_obs);
     print_scaled(t_ed, 3510);
-    printf(" V | isr %u cyc | faults %x\n", isr_cycles, faults);
+    printf(" V | isr %u cyc | faults %x", isr_cycles, faults);
+    if (t_udc_min != 32767) {
+        printf(" | Udc min ");
+        print_scaled(t_udc_min, (int16_t)(U_DCB_MAX_V * 100 * 32768.0 / 32760.0));
+        printf(" V");
+    }
+    printf(" | uv dips %u\n", uv_glitch);
     t_ipk = 0;
+    t_udc_min = 32767;
 }
 
 int main(void)
@@ -322,7 +455,8 @@ int main(void)
     DSC_REG16(SIM_PCE0) |= PCE0_GPIOF_BIT;
     printf("\npmsm-foc: Linix 45ZWN24-40 on FRDM-MC-LVPMSM, 10 kHz PWM\n");
     printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status\n");
-    printf("demo mode: on (sensorless speed FOC, speed profile forever)\n");
+    printf(DEMO_AUTOSTART ? "demo mode: on (sensorless speed FOC, speed profile forever)\n"
+                          : "demo mode: off at boot (d starts it); t tests the inverter legs\n");
     pwm_init();
     adc_init();
     protection_init();
@@ -338,7 +472,7 @@ int main(void)
 
     uint32_t next = cycles();
     uint16_t sw_prev = SW2_MASK;
-    uint16_t demo_on = 1, demo_i = N_DEMO - 1, demo_left = 10, fault_wait = 0;   /* start after 2 s */
+    uint16_t demo_on = DEMO_AUTOSTART, demo_i = N_DEMO - 1, demo_left = 10, fault_wait = 0;   /* start after 2 s */
     for (;;) {
         int ch = uart_getc();
         uint16_t sw = DSC_REG16(GPIOF_BASE + 0x0A) & SW2_MASK;      /* RAWDATA */
@@ -350,6 +484,58 @@ int main(void)
             printf("demo off\n");
         }
         switch (ch) {
+        case 'b':
+            if (state == ST_RUN || state == ST_ALIGN)
+                stop();
+            if (state == ST_STOP && !bench_req) {
+                printf("benchmark: rotor aligned, d-axis current sweep and step (about 4 s)\n");
+                uint16_t nf = 0;
+                while (nf < BENCH_NF && bench_hz[nf] * 22L < FS_HZ * 10)   /* below 0.45 fs */
+                    nf++;
+                bench_nf = nf;
+                /* 0.1 s per frequency: a whole number of cycles, as all
+                 * the frequencies are multiples of 10 Hz. */
+                for (uint16_t i = 0; i < nf; i++) {
+                    b_inc[i] = (uint32_t)bench_hz[i] * (uint32_t)(4294967296.0 / FS_HZ);
+                    b_len[i] = FS_HZ / 10;
+                }
+                bench_done = 0;
+                bench_req = 1;
+                run_req = 1;
+            }
+            break;
+        case 't':
+            /* Inverter leg test: each half-bridge alone, then all three,
+             * switching at 50 % duty for 2 ms. One leg alone can't drive
+             * current through the motor, so a fault (comparator trip)
+             * means shoot-through: a shorted switch in that leg. */
+            if (state == ST_STOP && !faults) {
+                static const char *const leg[] = {"A", "B", "C", "A+B+C"};
+                static const uint16_t en[] = {0x0110, 0x0220, 0x0440, 0x0770};
+                static const int16_t half[3] = {16384, 16384, 16384};
+                pwm_duty(half);
+                for (uint16_t k = 0; k < 4; k++) {
+                    DSC_REG16(PWMA_FSTS0) = PWM_FSTS0_FFULL0 | PWM_FSTS0_FFLAG0;
+                    t_ipk = 0;
+                    DSC_REG16(PWMA_OUTEN) = en[k];
+                    for (uint32_t t1 = cycles(); cycles() - t1 < CORE_HZ / 500;)
+                        ;
+                    DSC_REG16(PWMA_OUTEN) = 0;
+                    uint16_t tripped = DSC_REG16(PWMA_FSTS0) & PWM_FSTS0_FFLAG0;
+                    printf("leg test %s: %s, Udc ", leg[k], tripped ? "OVERCURRENT TRIP" : "ok");
+                    print_scaled(t_udc, (int16_t)(U_DCB_MAX_V * 100 * 32768.0 / 32760.0));
+                    printf(" V\n");
+                    if (tripped)
+                        break;
+                    for (uint32_t t1 = cycles(); cycles() - t1 < CORE_HZ / 10;)
+                        ;
+                }
+                DSC_REG16(PWMA_FSTS0) = PWM_FSTS0_FFULL0 | PWM_FSTS0_FFLAG0;
+                faults = 0;
+            } else {
+                printf("leg test: stop first and clear faults (s, c)\n");
+            }
+            break;
         case 'd':
             demo_on = !demo_on;
             printf("demo %s\n", demo_on ? "on" : "off");
@@ -392,6 +578,19 @@ int main(void)
         }
         if (ch > 0 && ch != '?')
             status();
+        if (bench_done) {
+            bench_done = 0;
+            printf("BENCH fs %ld pwm_half %d trigger %d latency_counts min %d max %d (100 MHz)\n",
+                   (long)FS_HZ, PWM_HALF, TRIG_COUNT, lat_min, lat_max);
+            for (uint16_t i = 0; i < bench_nf; i++)
+                printf("SFRA %u %ld %ld %ld %ld %ld\n", bench_hz[i], (long)b_len[i], (long)b_rs[i],
+                       (long)b_rc[i], (long)b_ys[i], (long)b_yc[i]);
+            printf("STEP %d %d %d", BENCH_BIAS, BENCH_STEP, STEP_PRE);
+            for (uint16_t i = 0; i < STEP_LEN; i++)
+                printf(" %d", step_buf[i]);
+            printf("\nBENCH END\n");
+            demo_left = 10;                         /* demo resumes after 2 s */
+        }
         if ((int32_t)(cycles() - next) >= 0) {
             next += CORE_HZ / 5;
             if (demo_on) {

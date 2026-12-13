@@ -11,7 +11,7 @@ TOOLCHAIN ?= ../dsp56800ex-open-toolchain
 LLVM    ?= $(firstword $(wildcard $(abspath $(TOOLCHAIN)/bin)) $(abspath $(TOOLCHAIN)/../llvm-build/bin))
 PYTHON  ?= python3
 OPT     ?= -O2
-CC      := $(LLVM)/clang --target=dsc $(OPT) -g -ffreestanding -fno-builtin -I$(TOOLCHAIN)/include -Isrc
+CC      := $(LLVM)/clang --target=dsc $(OPT) -g -ffreestanding -fno-builtin -I$(TOOLCHAIN)/include -Isrc $(CFLAGS)
 AS      := $(PYTHON) $(TOOLCHAIN)/tools/dsc-as
 PROBE   := $(PYTHON) $(TOOLCHAIN)/tools/dsc-probe
 
@@ -41,6 +41,13 @@ build:
 flash: $(OUT).bin
 	$(PROBE) flash 0 $<
 
+# Flash with the 24 V connected: stop, check STOP, flash an image that
+# boots with the outputs off, restart the demo (tools/safe-flash.sh).
+safe-flash:
+	$(MAKE) clean
+	$(MAKE) CFLAGS=-DDEMO_AUTOSTART=0 $(OUT).bin
+	PROBE="$(PROBE)" tools/safe-flash.sh $(OUT).bin
+
 uart:
 	$(TOOLCHAIN)/tools/uart-console
 
@@ -50,4 +57,4 @@ gdb: $(OUT).bin
 clean:
 	rm -rf build
 
-.PHONY: all flash uart gdb clean
+.PHONY: safe-flash all flash uart gdb clean

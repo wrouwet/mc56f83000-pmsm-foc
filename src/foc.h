@@ -10,7 +10,9 @@
 #define FOC_TS          0.0001          /* fast loop: 10 kHz */
 #define FOC_ALIGN_TICKS 3000            /* 0.3 s */
 
-enum foc_kind { FOC_SCALAR, FOC_OPENLOOP, FOC_SENSORLESS };
+/* FOC_BENCH: current loops only, angle 0, references set by the caller
+ * (frequency response and step tests at standstill, d axis). */
+enum foc_kind { FOC_SCALAR, FOC_OPENLOOP, FOC_SENSORLESS, FOC_BENCH };
 
 typedef struct {
     int32_t integ;                      /* Q30 */

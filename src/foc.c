@@ -268,6 +268,20 @@ void foc_fast(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
             f->f_ol = want;
         f->th_ol += (uint32_t)((f->f_ol >> 4) * 105);         /* Hz<<16 * 2^16 / 10^4 */
     }
+    if (f->kind == FOC_BENCH) {
+        th = 0;
+        s = 0;
+        c = 32767;
+        f->id = ial;
+        f->iq = ibe;
+        f->ud = pi_step(&f->pid, sat16((int32_t)f->id_ref - f->id), lim);
+        int16_t limq = f->limq < lim ? f->limq : lim;
+        f->uq = pi_step(&f->piq, sat16((int32_t)f->iq_ref - f->iq), limq);
+        f->ualpha = f->ud;
+        f->ubeta = f->uq;
+        foc_svm(f->ualpha, f->ubeta, f->kdc, duty);
+        return;
+    }
     observer(f, ial, ibe);
 
     if (f->kind == FOC_SCALAR) {

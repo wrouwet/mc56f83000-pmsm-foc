@@ -22,8 +22,9 @@ comes with the FRDM-MC-LVPMSM kits.
 - 24 V DC supply for the FRDM-MC-LVPMSM (a current-limited lab supply is
   the safer choice while experimenting).
 
-**Program the board before connecting the 24 V supply.** An EVK running some
-other program can leave the gate-driver inputs in any state.
+**Program the board before connecting the 24 V supply**, or, with the supply
+connected, only through `make safe-flash` (below). An EVK running some other
+program can leave the gate-driver inputs in any state.
 
 ## Build and run
 
@@ -36,6 +37,15 @@ other program can leave the gate-driver inputs in any state.
     make uart              # serial console, 115200 8N1
 
 Then connect the 24 V supply. After about two seconds the demo starts.
+
+**Reflashing with the 24 V connected:** `make safe-flash` (with
+`tools/uart-bridge.sh` running; `UART_DIR` points at its uart.in / uart.log).
+It stops the motor over the UART, checks that the firmware reports STOP,
+flashes an image whose outputs stay off at boot, and starts the demo again.
+Never halt or reset the core while the motor runs: PWM freezes on one
+voltage vector. With the outputs off, the floating PWM pins during the flash
+are harmless on the FRDM-MC-LVPMSM: 4.7 k pull-downs on the low-side inputs,
+the FAN7888's own input pull-downs and its shoot-through prevention.
 
 ## Using it
 
@@ -51,13 +61,17 @@ The console prints a status line five times a second while the motor runs:
 | `m` | control mode while stopped: scalar V/f, current FOC with an open-loop angle, sensorless speed FOC |
 | `c` | clear faults |
 | `?` | status |
+| `t` | inverter leg test (stopped) |
+| `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
 
 SW2 on the EVK starts and stops the motor.
 
 Demo profile (electrical Hz): 60, 100, 120, 40, 80, stop, -60, -100, -40,
 stop, and again. Faults (bit mask): 1 hardware over-current (comparator),
-2 phase current above 4 A, 4 DC bus below 18 V, 8 above 30 V, 16 stall. In
-demo mode the application restarts 3 s after a fault.
+2 phase current above 4 A, 4 DC bus below 18 V for 5 samples in a row
+(shorter dips are counted: "uv dips" and the lowest Udc in the status line),
+8 above 30 V, 16 stall. In demo mode the application restarts 3 s after a
+fault.
 
 `tools/uart-bridge.sh` shares the serial port between programs: it
 appends the board's output to `uart.log` and sends whatever is written to
@@ -107,6 +121,23 @@ ADC range) are constants at the top of `src/foc.c` and `src/main.c`.
 | Back-EMF seen by the observer | 4.7 V at 50 Hz el, 7.5 V at 80 Hz el |
 | Fast loop | 3070-3260 of the 10 000 cycles per PWM period (31-33 % CPU at 100 MHz) |
 | Code size | about 7.6 K words |
+
+## Current-loop benchmark (the metrics of TI's SPRACL1B)
+
+Command `b`, d-axis current at a fixed angle (0.6 A bias, 0.3 A sweep, 0.5 A
+step), 10 kHz PWM and sampling, through `tools/bench_report.py`:
+
+| | this demo (MC56F83789, 100 MHz, C) | TI F28379D (200 MHz, CPU + CLA + TMU, SPRACL1B) |
+|---|---|---|
+| latency, sampling to PWM update | 16.2-20.3 us | 0.96 us |
+| current-loop bandwidth (90 degree phase lag) | 490 Hz | 5 kHz |
+| phase margin | 81 degrees | 65 degrees |
+| 0.5 A step | 1.5 ms rise, no overshoot | |
+
+TI's F280049C (100 MHz): 1.8 us latency. This demo updates the PWM only at
+the end of the whole fast loop and its current controllers are tuned to
+288 Hz for a supply without current limit, so it is far behind a loop built
+for latency.
 
 Not done (compared with NXP's example): FreeMASTER, the encoder/position
 loop, motor parameter identification, field weakening, and speed-dependent
