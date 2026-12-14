@@ -56,6 +56,7 @@ typedef struct {
     /* speed loop */
     pi_t pis;
     uint16_t tick, phase_ticks;
+    int32_t spd_ref;                    /* speed loop reference, Hz << 16, ramped to the request */
     int16_t speed_hz;                   /* output: estimated / ramp speed */
     int16_t ualpha, ubeta;
     /* set by foc_update for the next foc_current */

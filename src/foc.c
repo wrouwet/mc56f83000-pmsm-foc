@@ -142,6 +142,7 @@ void foc_init(foc_t *f, uint16_t kind)
     f->kind = kind;
     f->th_ol = 0;
     f->f_ol = 0;
+    f->spd_ref = 0;
     pi_init(&f->pid, KP_D, KI_D);
     f->cpd = (dsp_pi_t){KP_D, KI_D, 0, 0, 0, 0, 0};
     f->cpq = (dsp_pi_t){KP_Q, KI_Q, 0, 0, 0, 0, 0};
@@ -358,6 +359,7 @@ void foc_update(foc_t *f)
                     f->blend = 0;
                     f->th_off = (int16_t)((uint16_t)(f->th_ol >> 16) - (uint16_t)(f->th_est >> 16));
                     f->pis.integ = (int32_t)f->iq_ref << 8;
+                    f->spd_ref = f->f_ol;           /* the speed loop starts from here */
                 }
             }
             f->speed_hz = (int16_t)(f->f_ol >> 16);
@@ -382,7 +384,18 @@ void foc_update(foc_t *f)
                 f->stalled = 1;
             if (++f->tick >= 10) {                          /* speed loop, 1 kHz */
                 f->tick = 0;
-                int32_t e = (int32_t)target - f->speed_hz;
+                /* The reference ramps to the request (RAMP_HZ_PER_S): a step
+                 * from 45 to 100 Hz right after the switch to the observer
+                 * asked for full current while its angle was still being
+                 * blended in, and the rotor was lost (stall). */
+                int32_t want = (int32_t)target << 16, rs = (int32_t)RAMP_HZ_PER_S * 65536 / 1000;
+                if (f->spd_ref < want - rs)
+                    f->spd_ref += rs;
+                else if (f->spd_ref > want + rs)
+                    f->spd_ref -= rs;
+                else
+                    f->spd_ref = want;
+                int32_t e = (f->spd_ref >> 16) - f->speed_hz;
                 if (e > 200)
                     e = 200;
                 if (e < -200)
