@@ -13,6 +13,8 @@
  *
  * Commands on the UART (115200 8N1, tools/uart-console) and SW2:
  *   r run   s stop   + / - speed   m mode   c clear fault   ? status
+ *   i identify Rs and Ld at standstill (applied when plausible)
+ *   p motor data, gains (and Ke while running sensorless)
  *   d demo on/off: the default at power-up; runs a speed profile in
  *     sensorless FOC forever (both directions, with stops and restarts)
  *     and restarts 3 s after a fault. */
@@ -21,6 +23,9 @@
 #include "board.h"
 #include "motor_hw.h"
 #include "foc.h"
+#include "motor_params.h"
+#include "ident.h"
+#include "params_cmd.h"
 
 /* Demo profile: electrical Hz (0 = stopped) and duration in 0.2 s ticks. */
 static const struct { int16_t hz; uint16_t ticks; } demo[] = {
@@ -32,12 +37,19 @@ static const struct { int16_t hz; uint16_t ticks; } demo[] = {
 #define DEMO_AUTOSTART 1        /* make CFLAGS=-DDEMO_AUTOSTART=0: outputs stay off at boot */
 #endif
 
-/* ---- Motor: Linix 45ZWN24-40 ---- */
-#define POLE_PAIRS      2
-#define RS_OHM          0.55
-#define LD_H            0.000403
-#define LQ_H            0.000512
-#define KE_VS           0.0154          /* V s / rad (electrical) */
+/* Motor data and tuning (defaults in motor_params.c, the motor data
+ * updated by identification) and the gains computed from them. Changed
+ * only while stopped; foc_init copies the gains at each start. */
+static motor_t motor;
+static tuning_t tuning;
+static foc_gains_t gains;
+
+/* Identification (command i): the two d currents of the Rs test. */
+#define IDENT_I1        AMPS(0.5)
+#define IDENT_I2        AMPS(1.0)
+static ident_t ident;
+static volatile uint16_t ident_req;
+static volatile int16_t ident_done;         /* 1 measured, -1 unusable, -2 fault */
 
 /* ---- Limits ---- */
 #define I_TRIP_A        4.0             /* phase current trip (software) */
@@ -48,7 +60,8 @@ static const struct { int16_t hz; uint16_t ticks; } demo[] = {
 #define AMPS(a)         Q15((a) / I_MAX_A)
 #define VOLTS_DCB(v)    ((int16_t)((v) / U_DCB_MAX_V * 32760.0))
 
-enum state { ST_STOP, ST_CALIB, ST_ALIGN, ST_RUN, ST_FAULT, ST_BENCH };
+/* The states from ST_ALIGN on drive the outputs. */
+enum state { ST_STOP, ST_CALIB, ST_FAULT, ST_ALIGN, ST_RUN, ST_BENCH, ST_IDENT };
 enum mode { MODE_SCALAR, MODE_FOC_OPENLOOP, MODE_FOC_SENSORLESS, N_MODES };
 static const char *const mode_name[] = {"scalar V/f", "current FOC, open-loop angle",
                                         "sensorless speed FOC"};
@@ -208,6 +221,8 @@ static void protection_init(void)
 static void fault(uint16_t f)
 {
     pwm_outputs(0);
+    if (state == ST_IDENT)
+        ident_done = -2;
     faults |= f;
     state = ST_FAULT;
 }
@@ -331,7 +346,7 @@ __attribute__((interrupt)) void __vec_30(void)
      * previous one (bench_ref), so it adds nothing here. */
     int bench_on = state == ST_BENCH;
     int16_t t1 = PWM_NOW();
-    if (state == ST_ALIGN || state == ST_RUN || bench_on) {
+    if (state >= ST_ALIGN) {
         int16_t duty[3];
         foc_current(&foc, ia, ib, ic, duty);
         int16_t t2 = PWM_NOW();
@@ -354,7 +369,7 @@ __attribute__((interrupt)) void __vec_30(void)
     if (pk > t_ipk)
         t_ipk = pk;
 
-    if (state == ST_ALIGN || state == ST_RUN || state == ST_BENCH) {
+    if (state >= ST_ALIGN) {
         if (udc < t_udc_min)
             t_udc_min = udc;
         if (pk > AMPS(I_TRIP_A))
@@ -388,7 +403,7 @@ __attribute__((interrupt)) void __vec_30(void)
         off_b += rb;
         off_c += rc;
         if (++calib_n == 256 && bench_req) {
-            foc_init(&foc, FOC_BENCH);
+            foc_init(&foc, FOC_BENCH, &gains);
             foc.id_ref = foc.iq_ref = 0;
             bench_phase = 1;
             bench_ticks = 0;
@@ -399,9 +414,15 @@ __attribute__((interrupt)) void __vec_30(void)
             st_ref = st_cur = 0;
             state = ST_BENCH;
             pwm_outputs(1);
+        } else if (calib_n == 256 && ident_req) {
+            foc_init(&foc, FOC_BENCH, &gains);
+            ident_start(&ident, IDENT_I1, IDENT_I2);
+            ident_req = 0;
+            state = ST_IDENT;
+            pwm_outputs(1);
         } else if (calib_n == 256) {
             foc_init(&foc, mode == MODE_SCALAR ? FOC_SCALAR
-                         : mode == MODE_FOC_OPENLOOP ? FOC_OPENLOOP : FOC_SENSORLESS);
+                         : mode == MODE_FOC_OPENLOOP ? FOC_OPENLOOP : FOC_SENSORLESS, &gains);
             timer = 0;
             state = ST_ALIGN;
             pwm_outputs(1);
@@ -426,6 +447,19 @@ __attribute__((interrupt)) void __vec_30(void)
         bench_meas(udc);
         bench_ref();                    /* the next tick's reference (or the end) */
         break;
+    case ST_IDENT: {
+        foc.udc = udc;
+        foc_update(&foc);
+        int r = ident_step(&ident, &foc);
+        if (r) {
+            static const int16_t half[3] = {16384, 16384, 16384};
+            pwm_outputs(0);
+            pwm_duty(half);
+            state = ST_STOP;
+            ident_done = (int16_t)r;
+        }
+        break;
+    }
     default:
         break;
     }
@@ -468,7 +502,7 @@ static void print_scaled(int16_t x, int16_t scale100)
 
 static void status(void)
 {
-    static const char *const sname[] = {"STOP", "CALIB", "ALIGN", "RUN", "FAULT", "BENCH"};
+    static const char *const sname[] = {"STOP", "CALIB", "FAULT", "ALIGN", "RUN", "BENCH", "IDENT"};
     printf("%s %s | Udc ", sname[state], mode_name[mode]);
     print_scaled(t_udc, (int16_t)(U_DCB_MAX_V * 100 * 32768.0 / 32760.0));
     printf(" V | req %d Hz el | est %d Hz el | Ipk ", speed_req_hz, t_speed);
@@ -497,7 +531,15 @@ int main(void)
     board_init();
     DSC_REG16(SIM_PCE0) |= PCE0_GPIOF_BIT;
     printf("\npmsm-foc: Linix 45ZWN24-40 on FRDM-MC-LVPMSM, 10 kHz PWM\n");
-    printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status\n");
+    printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status, i identify, p params\n");
+    motor = MOTOR_LINIX_45ZWN24_40;
+    tuning = TUNING_DEFAULT;
+    const char *e = foc_gains_compute(&gains, &motor, &tuning);
+    if (e) {
+        printf("default gains out of range: %s; stopped\n", e);
+        for (;;)
+            ;
+    }
     printf(DEMO_AUTOSTART ? "demo mode: on (sensorless speed FOC, speed profile forever)\n"
                           : "demo mode: off at boot (d starts it); t tests the inverter legs\n");
     pwm_init();
@@ -522,7 +564,7 @@ int main(void)
         if (sw_prev && !sw)
             ch = state == ST_STOP ? 'r' : 's';
         sw_prev = sw;
-        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == 'm')) {
+        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == 'm' || ch == 'i')) {
             demo_on = 0;                                /* manual control */
             printf("demo off\n");
         }
@@ -530,7 +572,7 @@ int main(void)
         case 'b':
             if (state == ST_RUN || state == ST_ALIGN)
                 stop();
-            if (state == ST_STOP && !bench_req) {
+            if (state == ST_STOP && !bench_req && !ident_req) {
                 printf("benchmark: rotor aligned, d-axis current sweep and step (about 4 s)\n");
                 uint16_t nf = 0;
                 while (nf < BENCH_NF && bench_hz[nf] * 22L < FS_HZ * 10)   /* below 0.45 fs */
@@ -591,6 +633,24 @@ int main(void)
             if (state == ST_STOP)
                 run_req = 1;
             break;
+        case 'i':
+            if (state == ST_RUN || state == ST_ALIGN)
+                stop();
+            if (state == ST_STOP && !faults && !bench_req && !ident_req) {
+                printf("ident: rotor aligned on the d axis, Rs at 0.5 / 1.0 A, Ld from a voltage step (about 1.2 s)\n");
+                ident_done = 0;
+                ident_req = 1;
+                run_req = 1;
+            } else {
+                printf("ident: stop first and clear faults (s, c)\n");
+            }
+            break;
+        case 'p':
+            params_print(&motor, &gains);
+            /* Ke from the observer while it runs (diagnostic only). */
+            if (state == ST_RUN && mode == MODE_FOC_SENSORLESS && (t_obs > gains.merge_hz || t_obs < -gains.merge_hz))
+                params_print_ke(t_ed, t_obs);
+            break;
         case 's':
             stop();
             break;
@@ -619,8 +679,13 @@ int main(void)
         default:
             break;
         }
-        if (ch > 0 && ch != '?')
+        if (ch > 0 && ch != '?' && ch != 'p')
             status();
+        if (ident_done) {
+            int16_t d = ident_done;
+            ident_done = 0;
+            params_ident_report(&ident, d, &motor, &tuning, &gains);
+        }
         if (bench_done) {
             bench_done = 0;
             printf("BENCH fs %ld pwm_half %d trigger %d latency_counts min %d max %d (100 MHz)\n",

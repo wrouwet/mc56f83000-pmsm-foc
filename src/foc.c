@@ -2,61 +2,20 @@
  * current PI loops, space-vector modulation, an open-loop start-up ramp,
  * a back-EMF observer in the estimated d-q (gamma-delta) frame with a
  * tracking observer for angle and speed, and a speed PI loop.
- * Motor: Linix 45ZWN24-40 (parameters below), 10 kHz fast loop. */
+ * Motor data and tuning: motor_params.c. 10 kHz fast loop. */
 #include "foc.h"
 
-/* Motor */
-#define RS      0.55                    /* ohm */
-#define LD      0.000403                /* H */
-#define LQ      0.000512                /* H */
 #define PI_F    3.14159265358979
-
-#define KI2U    (FOC_I_SCALE / FOC_U_SCALE)
-#define W_S     (2 * PI_F * FOC_F_SCALE)
 #define Q15F(x) ((int16_t)((x) * 32768.0 + 0.5))
-#define AMPS(a) Q15F((a) / FOC_I_SCALE)
 #define VOLTS(v) Q15F((v) / FOC_U_SCALE)
 
-/* Current loops: zeta = 1, 288 Hz. */
-#define WC      (2 * PI_F * 288)
-#define KP_D    Q15F((2 * WC * LD - RS) * KI2U)
-#define KI_D    Q15F(WC * WC * LD * FOC_TS * KI2U)
-#define KP_Q    Q15F((2 * WC * LQ - RS) * KI2U)
-#define KI_Q    Q15F(WC * WC * LQ * FOC_TS * KI2U)
-/* BEMF observer: current model error PI, zeta = 1, 300 Hz. */
-#define WO      (2 * PI_F * 300)
-#define KP_OD   Q15F(2 * WO * LD * KI2U)
-#define KI_OD   Q15F(WO * WO * LD * FOC_TS * KI2U)
-#define KP_OQ   Q15F(2 * WO * LQ * KI2U)
-#define KI_OQ   Q15F(WO * WO * LQ * FOC_TS * KI2U)
-#define G_D     ((int16_t)(FOC_TS / LD / KI2U * 4096 + 0.5))     /* Q12 */
-#define G_Q     ((int16_t)(FOC_TS / LQ / KI2U * 4096 + 0.5))
-#define R_S     Q15F(RS * KI2U)
-#define WL_D    Q15F(W_S * LD * KI2U)
-#define WL_Q    Q15F(W_S * LQ * KI2U)
-/* Tracking observer: angle error (Q15 of 1 rad) to speed, 70 Hz. */
-#define WT      (2 * PI_F * 70)
-#define KP_T    Q15F(2 * WT / W_S)
-#define KI_T    Q15F(WT * WT * FOC_TS / W_S)
+/* The motor-dependent gains are in f->g (motor_params.c). */
 #define TH_PER_W 5243                   /* FOC_F_SCALE * Ts * 2^32 / 2^15 */
 
 /* Start-up and speed loop */
-#define I_ALIGN         AMPS(1.0)
-#define I_START         AMPS(1.2)
-#define MERGE_HZ        40
 #define RAMP_HZ_PER_S   80
 #define U_BOOST         VOLTS(1.0)
 #define V_PER_HZ        VOLTS(0.12)
-#define IQ_MAX          AMPS(2.0)
-/* Braking (regenerative) current limit: the 24 V adapter can't take energy
- * back, so hard braking pumps up the DC bus, the adapter drops out and the
- * bus collapses (the undervoltage faults at the 120 -> 40 Hz demo step).
- * Decelerations are left mostly to friction and the load. */
-#define IQ_REGEN        AMPS(0.3)
-/* Speed PI on the error in Hz (electrical): iq (Q15 of FOC_I_SCALE) per
- * Hz, and the integral's step per ms in 1/256 of that. */
-#define KP_SPEED        ((int32_t)(0.01 / FOC_I_SCALE * 32768))      /* 0.01 A/Hz */
-#define KI_SPEED        ((int32_t)(0.0005 / FOC_I_SCALE * 32768 * 256))  /* 0.0005 A/Hz/ms */
 
 static const int16_t quarter[65] = {
     0, 804, 1608, 2410, 3212, 4011, 4808, 5602, 6393, 7179, 7962, 8739, 9512,
@@ -137,18 +96,19 @@ void foc_svm(int16_t ualpha, int16_t ubeta, int32_t kdc, int16_t duty[3])
     }
 }
 
-void foc_init(foc_t *f, uint16_t kind)
+void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
 {
     f->kind = kind;
+    f->g = *g;
     f->th_ol = 0;
     f->f_ol = 0;
     f->spd_ref = 0;
-    pi_init(&f->pid, KP_D, KI_D);
-    f->cpd = (dsp_pi_t){KP_D, KI_D, 0, 0, 0, 0, 0};
-    f->cpq = (dsp_pi_t){KP_Q, KI_Q, 0, 0, 0, 0, 0};
-    pi_init(&f->piq, KP_Q, KI_Q);
-    pi_init(&f->peg, KP_OD, KI_OD);
-    pi_init(&f->ped, KP_OQ, KI_OQ);
+    pi_init(&f->pid, g->kp_d, g->ki_d);
+    f->cpd = (dsp_pi_t){g->kp_d, g->ki_d, 0, 0, 0, 0, 0};
+    f->cpq = (dsp_pi_t){g->kp_q, g->ki_q, 0, 0, 0, 0, 0};
+    pi_init(&f->piq, g->kp_q, g->ki_q);
+    pi_init(&f->peg, g->kp_od, g->ki_od);
+    pi_init(&f->ped, g->kp_oq, g->ki_oq);
     f->pis.integ = 0;
     f->id_ref = f->iq_ref = 0;
     f->id = f->iq = f->ud = f->uq = 0;
@@ -192,11 +152,11 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
     f->eg = pi_step(&f->peg, sat16((int32_t)f->ig_hat - ig), 32000);
     f->ed = pi_step(&f->ped, sat16((int32_t)f->id_hat - idl), 32000);
     /* Current model, one step ahead. */
-    int16_t wlq = mul(f->w_est, WL_Q), wld = mul(f->w_est, WL_D);
-    int32_t dg = (int32_t)ug - mul(R_S, ig) + mul(wlq, idl) - f->eg;
-    int32_t dd = (int32_t)udl - mul(R_S, idl) - mul(wld, ig) - f->ed;
-    f->ig_hat = sat16(f->ig_hat + ((dg * G_D) >> 12));
-    f->id_hat = sat16(f->id_hat + ((dd * G_Q) >> 12));
+    int16_t wlq = mul(f->w_est, f->g.wl_q), wld = mul(f->w_est, f->g.wl_d);
+    int32_t dg = (int32_t)ug - mul(f->g.r_s, ig) + mul(wlq, idl) - f->eg;
+    int32_t dd = (int32_t)udl - mul(f->g.r_s, idl) - mul(wld, ig) - f->ed;
+    f->ig_hat = sat16(f->ig_hat + ((dg * f->g.g_d) >> 12));
+    f->id_hat = sat16(f->id_hat + ((dd * f->g.g_q) >> 12));
     /* Angle error: -e_gamma / e_delta (rotor ahead of the estimate > 0),
      * with 1 / |e_delta| from the 1 kHz step. e_gamma is clamped to
      * +-|e_delta| / 2 first: the error saturates at 0.5 rad anyway, and the
@@ -218,12 +178,12 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
     } else if (f->kind == FOC_OPENLOOP) {
         f->w_integ = f->f_ol * 41;
     }
-    f->w_integ += (int32_t)KI_T * err;
+    f->w_integ += (int32_t)f->g.ki_t * err;
     if (f->w_integ > (32000L << 15))
         f->w_integ = 32000L << 15;
     if (f->w_integ < -(32000L << 15))
         f->w_integ = -(32000L << 15);
-    f->w_est = sat16((((int32_t)KP_T * err) >> 15) + (f->w_integ >> 15));
+    f->w_est = sat16((((int32_t)f->g.kp_t * err) >> 15) + (f->w_integ >> 15));
     f->th_est += (uint32_t)((int32_t)f->w_est * TH_PER_W);
     f->w_filt = (int16_t)(f->w_filt + ((f->w_est - f->w_filt) >> 5));
 }
@@ -309,7 +269,7 @@ void foc_update(foc_t *f)
     if (!aligning) {
         int32_t want = (int32_t)target << 16;
         if (f->kind == FOC_SENSORLESS && !f->sensorless)
-            want = (int32_t)(target >= 0 ? MERGE_HZ + 5 : -MERGE_HZ - 5) << 16;
+            want = (int32_t)(target >= 0 ? f->g.merge_hz + 5 : -f->g.merge_hz - 5) << 16;
         if (f->f_ol < want - step)
             f->f_ol += step;
         else if (f->f_ol > want + step)
@@ -340,17 +300,17 @@ void foc_update(foc_t *f)
     } else {
         if (aligning) {
             th = 0;
-            f->id_ref = (int16_t)((int32_t)I_ALIGN * f->phase_ticks / FOC_ALIGN_TICKS);
+            f->id_ref = (int16_t)((int32_t)f->g.i_align * f->phase_ticks / FOC_ALIGN_TICKS);
             f->iq_ref = 0;
         } else if (f->kind == FOC_OPENLOOP || !f->sensorless) {
             th = (uint16_t)(f->th_ol >> 16);
             dth = dth_ol;
             f->id_ref = 0;
-            f->iq_ref = f->f_ol >= 0 ? I_START : (int16_t)-I_START;
+            f->iq_ref = f->f_ol >= 0 ? f->g.i_start : (int16_t)-f->g.i_start;
             if (f->kind == FOC_SENSORLESS) {
                 int16_t hz = (int16_t)(f->f_ol >> 16);
                 int16_t e = f->th_err < 0 ? (int16_t)-f->th_err : f->th_err;
-                if ((hz >= MERGE_HZ || hz <= -MERGE_HZ) && e < 8192)   /* 0.25 rad */
+                if ((hz >= f->g.merge_hz || hz <= -f->g.merge_hz) && e < 8192)   /* 0.25 rad */
                     f->locked++;
                 else
                     f->locked = 0;
@@ -376,7 +336,7 @@ void foc_update(foc_t *f)
              * the back-EMF not on the delta axis, for 0.2 s. */
             int16_t sp = f->speed_hz < 0 ? (int16_t)-f->speed_hz : f->speed_hz;
             int16_t ed = f->speed_hz < 0 ? (int16_t)-f->ed : f->ed;
-            if (sp < MERGE_HZ / 3 || ed < VOLTS(0.3))
+            if (sp < f->g.merge_hz / 3 || ed < VOLTS(0.3))
                 f->stall_ticks++;
             else if (f->stall_ticks)
                 f->stall_ticks--;
@@ -400,15 +360,15 @@ void foc_update(foc_t *f)
                     e = 200;
                 if (e < -200)
                     e = -200;
-                /* Motoring up to IQ_MAX, braking up to IQ_REGEN. */
-                int32_t hi = f->speed_hz >= 0 ? IQ_MAX : IQ_REGEN;
-                int32_t lo = f->speed_hz >= 0 ? -IQ_REGEN : -IQ_MAX;
-                f->pis.integ += KI_SPEED * e;
+                /* Motoring up to iq_max, braking up to iq_regen. */
+                int32_t hi = f->speed_hz >= 0 ? f->g.iq_max : f->g.iq_regen;
+                int32_t lo = f->speed_hz >= 0 ? -f->g.iq_regen : -f->g.iq_max;
+                f->pis.integ += f->g.ki_speed * e;
                 if (f->pis.integ > (hi << 8))
                     f->pis.integ = hi << 8;
                 if (f->pis.integ < (lo << 8))
                     f->pis.integ = lo << 8;
-                int32_t iq = KP_SPEED * e + (f->pis.integ >> 8);
+                int32_t iq = f->g.kp_speed * e + (f->pis.integ >> 8);
                 f->iq_ref = (int16_t)(iq > hi ? hi : iq < lo ? lo : iq);
             }
         }

@@ -62,6 +62,8 @@ The console prints a status line five times a second while the motor runs:
 | `c` | clear faults |
 | `?` | status |
 | `t` | inverter leg test (stopped) |
+| `i` | identify Rs and Ld at standstill (stops the motor first): rotor aligned on the d axis, Rs from two d currents (0.5 and 1.0 A), Ld from a voltage step; about 1.2 s. Values within half to twice the defaults are used (Lq scaled by the default Lq/Ld) until the next reset |
+| `p` | motor data and gains; while running sensorless above 40 Hz, also Ke from the observer's back-EMF |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
 
 SW2 on the EVK starts and stops the motor.
@@ -108,9 +110,36 @@ start-up and in every non-running state.
   observer's angle over 0.2 s and the speed PI loop (1 kHz) takes over.
 - Scalar mode: V/f with boost.
 
-Motor parameters (Rs 0.55 ohm, Ld 0.403 mH, Lq 0.512 mH, Ke 0.0154 V s/rad,
-2 pole pairs) and the power stage's scales (+-8.25 A and 60.8 V over the
-ADC range) are constants at the top of `src/foc.c` and `src/main.c`.
+Motor data (Rs 0.55 ohm, Ld 0.403 mH, Lq 0.512 mH, Ke 0.0154 V s/rad, 2 pole
+pairs from the datasheet) and the controller tuning (bandwidths, start-up
+currents, speed-loop gains) are structs in `src/motor_params.c`; the
+fixed-point gains are computed from them at start-up and after an
+identification run (`foc_gains_compute`, software float, outside the fast
+loop). `make test-host` checks that the defaults give the gains the old
+compile-time constants gave. The power stage's scales (+-8.25 A and 60.8 V
+over the ADC range) are in `src/foc.h`.
+
+**Identification** (`src/ident.c`, command `i`; design in
+`docs/motor-params-design.md`). With the rotor held on the d axis: Rs =
+(ud2 - ud1) / (id2 - id1) at 0.5 and 1.0 A, which cancels most of the
+inverter's dead-time voltage; then the d PI's output is held and stepped by
+ud2 - ud1, and tau = L / R comes from the 20 % and 80 % points of the
+current rise ((t80 - t20) / ln 4, independent of the PWM delay); Ld = Rs
+tau. The fast loop does integer work only; the result is computed in the
+main loop. Measured on this setup (motor, cable, power stage):
+
+| | datasheet | identified |
+|---|---|---|
+| Rs | 0.55 ohm | 1.06 ohm (step response: 1.16) |
+| Ld | 0.403 mH | 0.63 mH (tau 0.60 ms) |
+| Ke (observer, 40-120 Hz el) | 15.4 mV s/rad | 14.4-15.1 mV s/rad |
+| current loop crossover / phase margin | 201 Hz / 81 deg | 289 Hz / 72 deg (design: 288 Hz) |
+| -3 dB bandwidth, 0.5 A step rise | 238 Hz, 1.5 ms | 423 Hz, 0.8 ms (0.2 % overshoot) |
+
+With the identified values the current loop lands on its design crossover;
+the demo profile runs on them without faults. Rs may still read high: at
+0.5-1 A the current ripple can cross zero within a PWM period, where the
+dead-time voltage still depends on the current.
 
 ## Measured (Linix 45ZWN24-40, no load, 24.6 V)
 
@@ -120,7 +149,7 @@ ADC range) are constants at the top of `src/foc.c` and `src/main.c`.
 | Phase current at constant speed | 0.2 A (40 Hz el) to 0.4 A (120 Hz el) peak |
 | Back-EMF seen by the observer | 4.7 V at 50 Hz el, 7.5 V at 80 Hz el |
 | Fast loop | 3070-3260 of the 10 000 cycles per PWM period (31-33 % CPU at 100 MHz) |
-| Code size | about 7.6 K words |
+| Code size | about 20.8 K words, 9.0 K of them run from program RAM |
 
 ## Current-loop benchmark (the metrics of TI's SPRACL1B)
 

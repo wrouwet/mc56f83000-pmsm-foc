@@ -4,6 +4,7 @@
 # TOOLCHAIN=...): its clang, assembler, runtime and probe tool.
 #   make         build/pmsm-foc.bin
 #   make flash   program it and run it (before connecting the 24 V supply!)
+#   make test-host  host check of the run-time gain computation
 #   make uart    serial console: d demo, r run, s stop, +/- speed, m mode,
 #                c clear fault, ? status
 
@@ -17,12 +18,12 @@ AS      := $(PYTHON) $(TOOLCHAIN)/tools/dsc-as
 PROBE   := $(PYTHON) $(TOOLCHAIN)/tools/dsc-probe
 
 OUT     := build/pmsm-foc
-ASMS    := build/main.s build/foc.s build/board.s
+ASMS    := build/main.s build/foc.s build/board.s build/motor_params.s build/ident.s build/params_cmd.s
 # Run from program RAM (dsc-as --ram; crt0 copies it there): the flash runs
 # at 25 MHz and code that runs once per ISR misses its cache. The fast loop
 # (main.c's ISR, foc.c) and the core kernels: latency 8.6 instead of 12.6 us.
 RAM     ?= build/main.s build/foc.s $(TOOLCHAIN)/libs/core/src/asm/dsp_dsc.asm
-HDRS    := src/foc.h src/motor_hw.h src/board.h
+HDRS    := src/foc.h src/motor_hw.h src/board.h src/motor_params.h src/ident.h src/params_cmd.h
 
 all: $(OUT).bin
 
@@ -62,6 +63,11 @@ safe-flash:
 	$(MAKE) CFLAGS=-DDEMO_AUTOSTART=0 $(OUT).bin
 	PROBE="$(PROBE)" tools/safe-flash.sh $(OUT).bin
 
+# Host check: the run-time gains equal the old compile-time ones.
+test-host: | build
+	cc -Wall -Wextra -I$(TOOLCHAIN)/include -I$(CORE)/include -Isrc tests/gains_host.c src/motor_params.c -o build/gains_host
+	build/gains_host
+
 uart:
 	$(TOOLCHAIN)/tools/uart-console
 
@@ -71,4 +77,4 @@ gdb: $(OUT).bin
 clean:
 	rm -rf build
 
-.PHONY: safe-flash all flash uart gdb clean
+.PHONY: safe-flash all flash test-host uart gdb clean

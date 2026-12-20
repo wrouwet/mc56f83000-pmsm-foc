@@ -3,6 +3,7 @@
 #define FOC_H
 #include <stdint.h>
 #include "dsp.h"                    /* the toolchain's libs/core */
+#include "motor_params.h"
 
 /* Scales: Q15 1.0 = */
 #define FOC_I_SCALE     8.25            /* A (ADC full scale of the power stage) */
@@ -22,6 +23,7 @@ typedef struct {
 
 typedef struct {
     uint16_t kind;
+    foc_gains_t g;                      /* from foc_gains_compute, copied by foc_init */
     int16_t speed_req_hz;               /* input: electrical Hz */
     int16_t udc;                        /* input: DC-bus ADC result (0..32760) */
     /* angle and frequency of the open-loop ramp */
@@ -67,7 +69,7 @@ typedef struct {
     int16_t ua_prev, ub_prev;           /* voltage applied over the period just ended */
 } foc_t;
 
-void foc_init(foc_t *f, uint16_t kind);
+void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g);
 /* The fast loop in two halves: foc_current right after the ADC (Clarke, Park
  * with the predicted angle, the current PIs, inverse Park, SVM: the duties
  * for the PWM), foc_update after the PWM is written (observer, angle and

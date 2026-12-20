@@ -1,7 +1,13 @@
 # Runtime motor parameters and start-up identification (design sketch)
 
-Status: proposal. Nothing here is built or tested. The prototype code is
-meant to be adapted, not pasted in as is.
+Status: steps 1 and 3 of the integration plan (section 6) are built and
+tested on the board: `src/motor_params.[ch]`, `src/ident.[ch]`,
+`src/params_cmd.[ch]`, commands `i` and `p` (see the README). Differences
+from the sketch below: the voltage step holds the d PI's output (gains
+zeroed, integrator set) instead of an `open_ud` flag in `foc_current`; it
+starts from the 0.5 A bias, so the rotor stays held; tau comes from the
+20 % and 80 % crossings; the fast loop does integer work only. Steps 2
+(set commands), 4 (flash) and 5 are not done.
 
 ## 1. Where things stand
 
