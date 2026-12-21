@@ -102,6 +102,9 @@ void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
     f->th_ol = 0;
     f->f_ol = 0;
     f->spd_ref = f->spd_flt = 0;
+    for (uint16_t k = 0; k < 32; k++)
+        f->wr[k] = 0;
+    f->wr_i = 0;
     f->iq_dist = 0;
     f->speed_req_frac = 0;
     f->hfi = 0;
@@ -110,6 +113,11 @@ void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
     f->hf_amp = 0;
     f->hf_inv = 0;
     f->pol_p = f->pol_m = 0;
+    for (uint16_t k = 0; k < 4; k++)
+        f->ha[k] = f->tr[k] = 0;        /* hc, h_learn: kept across starts (the main loop's) */
+    f->hn = 0;
+    f->h_req = 0;
+    f->hf_mix = 0;
     pi_init(&f->pid, g->kp_d, g->ki_d);
     f->cpd = (dsp_pi_t){g->kp_d, g->ki_d, 0, 0, 0, 0, 0};
     f->cpq = (dsp_pi_t){g->kp_q, g->ki_q, 0, 0, 0, 0, 0};
@@ -221,14 +229,24 @@ static void hfi_track(foc_t *f)
     int16_t a = f->hd < 0 ? (int16_t)-f->hd : f->hd;
     f->hf_amp = (int16_t)(f->hf_amp + ((a - f->hf_amp) >> 6));
     int16_t err = 0;
+    /* cos / sin of 2 and 4 theta from this sample's angle (s, c) */
+    int16_t c = f->c, s = f->s;
+    int16_t c2 = (int16_t)(mul(c, c) - mul(s, s)), s2 = (int16_t)(2 * mul(s, c));
+    f->tr[0] = c2;
+    f->tr[1] = s2;
+    f->tr[2] = (int16_t)(mul(c2, c2) - mul(s2, s2));
+    f->tr[3] = (int16_t)(2 * mul(s2, c2));
     if (f->hf_inv) {
         int16_t x = f->hd < 0 ? (int16_t)-f->hq : f->hq;
         int32_t e = (((int32_t)x * f->hf_inv) >> 9);        /* Q15 of x / amp */
         e = (e * f->g.hf_k) >> 12;
+        int32_t comp = 0;
+        for (uint16_t k = 0; k < 4; k++)
+            comp += (int32_t)f->hc[k] * f->tr[k];
+        e -= comp >> 15;
         err = e > 16384 ? 16384 : e < -16384 ? -16384 : (int16_t)e;
     }
     f->th_err = err;
-    track(f, err);
 }
 
 /* The current path with the library's assembly kernels (libs/core):
@@ -343,6 +361,7 @@ void foc_update(foc_t *f)
     if (f->kind == FOC_BENCH) {
         if (f->hfi) {                                           /* HFI tests: its angle */
             hfi_track(f);
+            track(f, f->th_err);
             th = (uint16_t)((f->th_est >> 16) + (((int32_t)f->w_est * TH_PER_W) >> 16));
             f->s = foc_sin(th);
             f->c = foc_cos(th);
@@ -353,11 +372,46 @@ void foc_update(foc_t *f)
         return;
     }
     int16_t err_b = observer(f, f->ial, f->ibe);
-    if (f->hfi)
+    if (f->hfi) {
         hfi_track(f);                   /* below hf_on_hz .. hf_off_hz: the injection's angle */
-    else {
+        /* Learning HFI's error map while the back-EMF also sees the rotor
+         * (12 .. 30 Hz): the difference of the two errors is HFI's error
+         * (the observer's own is the same at every angle). Not 6 theta:
+         * the cogging's real 6 f motion reaches the two differently. */
+        int16_t hz = (int16_t)(((int32_t)f->w_filt * 400) >> 15);
+        if (hz < 0)
+            hz = (int16_t)-hz;
+        if (f->h_learn && f->inv_bemf && f->sensorless && f->hf_mix == 0 && hz >= 12 && hz <= 30 &&
+            f->hn < 60000) {
+            int16_t d = sat16((int32_t)f->th_err - err_b);
+            for (uint16_t k = 0; k < 4; k++)
+                f->ha[k] += ((int32_t)d * f->tr[k]) >> 15;
+            f->hn++;
+        }
+        /* Leaving HFI: the back-EMF's error blended in over 25 ms, the
+         * injection still on; then off. */
+        int16_t e = f->th_err;
+        if (f->hf_mix) {
+            e = (int16_t)(((int32_t)err_b * f->hf_mix + (int32_t)e * (256 - f->hf_mix)) >> 8);
+            if (++f->hf_mix > 256) {
+                f->hfi = 0;
+                f->hf_mix = 0;
+            }
+        }
+        f->th_err = e;
+        track(f, e);
+    } else {
         f->th_err = err_b;
         track(f, err_b);
+    }
+    if (f->h_req) {
+        for (uint16_t k = 0; k < 4; k++) {
+            f->hs[k] = f->ha[k];
+            f->ha[k] = 0;
+        }
+        f->hsn = f->hn;
+        f->hn = 0;
+        f->h_req = 0;
     }
     uint16_t dth_obs = (uint16_t)(((int32_t)f->w_est * TH_PER_W) >> 16);
 
@@ -460,8 +514,8 @@ void foc_update(foc_t *f)
              * switched back and forth. */
             if (f->g.hf_on_hz) {
                 int16_t sr = (int16_t)((f->spd_ref < 0 ? -f->spd_ref : f->spd_ref) >> 16);
-                if (f->hfi && sr > f->g.hf_off_hz && sp > f->g.hf_on_hz && f->inv_bemf) {
-                    f->hfi = 0;
+                if (f->hfi && !f->hf_mix && sr > f->g.hf_off_hz && sp > f->g.hf_on_hz && f->inv_bemf) {
+                    f->hf_mix = 1;                  /* blend over to the back-EMF */
                 } else if (!f->hfi && sr < f->g.hf_on_hz) {
                     f->hd_prev = f->id;
                     f->hq_prev = f->iq;
@@ -505,7 +559,24 @@ void foc_update(foc_t *f)
                 /* Errors in 1/16 Hz from the filtered estimate: speed_hz,
                  * truncated to whole Hz, made the speed sit 0.5 Hz high
                  * on average and iq step by kp per Hz. */
-                int32_t w16 = ((int32_t)f->w_filt * 25) >> 7;     /* 400 * 16 / 32768 */
+                /* Below 30 Hz, the speed over one cogging period (1 / 6 f
+                 * by the reference, this motor's slots and poles give 6
+                 * cogging periods per electrical turn; 8 ms at most): the
+                 * speed ripple it makes, which a 10 Hz speed loop can't
+                 * take out, stays out of iq. Above, the estimate as it is
+                 * (the autotuner's range). */
+                f->wr[f->wr_i++ & 31] = f->w_filt;
+                int32_t sr = (f->spd_ref < 0 ? -f->spd_ref : f->spd_ref) >> 16, wa = f->w_filt;
+                if (sr < 30) {
+                    /* at most 8 ms: 17 ms at 10 Hz cost the loop its margin
+                     * (it rang at 15 Hz) */
+                    int16_t m = sr > 20 ? (int16_t)((167 + sr / 2) / sr) : 8;
+                    int32_t sum = 0;
+                    for (int16_t k = 1; k <= m; k++)
+                        sum += f->wr[(f->wr_i - k) & 31];
+                    wa = sum / m;
+                }
+                int32_t w16 = (wa * 25) >> 7;                     /* 400 * 16 / 32768 */
                 int32_t ei = (f->spd_ref >> 12) - w16;
                 int32_t e = (r_p >> 12) - w16;
                 if (ei > 3200)

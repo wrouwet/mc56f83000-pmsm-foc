@@ -39,8 +39,8 @@
  * direction it runs in) and duration in 0.2 s ticks (the song: its own). */
 #define SONG 999
 static const struct { int16_t hz; uint16_t ticks; } demo[] = {
-    {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {SONG, 0}, {0, 15},
-    {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
+    {10, 15}, {20, 15}, {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {SONG, 0}, {0, 15},
+    {-10, 15}, {-20, 15}, {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
 };
 
 /* The demo's song: Ode to Joy (Beethoven), every note a step of the speed
@@ -110,6 +110,8 @@ static uint16_t adapt = 1;
 /* Start-up parameters from the live model (startup.h); start_new: set by
  * the fast loop at each sensorless start. */
 static startup_t su;
+/* HFI's error map, learned (hl_n: samples so far). */
+static uint32_t hl_n;
 static volatile uint16_t start_new;
 /* The song's next speed (Hz << 16), applied as a step by the fast loop. */
 static volatile int32_t song_ref;
@@ -727,6 +729,7 @@ int main(void)
     tune_init(&at, tuning.ki_ratio, tuning.sp_weight);
     tune_start(&at);
     st_init(&su, &tuning);
+    foc.h_learn = adapt;
     const char *e = foc_gains_compute(&gains, &motor, &tuning);
     if (e) {
         printf("default gains out of range: %s; stopped\n", e);
@@ -866,7 +869,11 @@ int main(void)
             break;
         case 'a':
             adapt = !adapt;
+            foc.h_learn = adapt;
             if (!adapt) {
+                for (uint16_t k = 0; k < 4; k++)
+                    foc.hc[k] = 0;                  /* HFI's error map off */
+                hl_n = 0;
                 foc.g.kp_speed = gains.kp_speed;    /* back to the default gains */
                 foc.g.ki_speed = gains.ki_speed;
                 foc.g.spd_zf = gains.spd_zf;
@@ -902,6 +909,7 @@ int main(void)
             params_print_jlive(&jl, &motor, adapt);
             params_print_autotune(&at, tuning.os_max);
             params_print_startup(&su, gains.merge_hz);
+            params_print_hfimap(foc.hc, hl_n);
             printf("speed PI in use: kp %ld ki %ld zf %d b %d\n", (long)foc.g.kp_speed,
                    (long)foc.g.ki_speed, foc.g.spd_zf, foc.g.spd_b);
             /* Ke from the observer while it runs (diagnostic only). */
@@ -1049,6 +1057,23 @@ int main(void)
                     start_watch = 0;
                 } else if (state == ST_STOP) {
                     start_watch = 0;
+                }
+            }
+            /* HFI's error map: every other tick the fast loop's sums
+             * (snapshot), the residual's harmonics integrated into hc. */
+            static uint16_t hl_wait;
+            if (!hl_wait) {
+                foc.h_req = 1;
+                hl_wait = 1;
+            } else if (!foc.h_req) {
+                hl_wait = 0;
+                if (foc.hsn >= 1000) {
+                    hl_n += foc.hsn;
+                    for (uint16_t k = 0; k < 4; k++) {
+                        int32_t a = foc.hs[k] / (int32_t)foc.hsn;   /* half the coefficient */
+                        int32_t c = foc.hc[k] + a;                 /* times 2 (coefficient), times 0.5 (gain) */
+                        foc.hc[k] = (int16_t)(c > 6554 ? 6554 : c < -6554 ? -6554 : c);
+                    }
                 }
             }
             /* Ke from the observer's back-EMF at a steady speed well above

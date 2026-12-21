@@ -33,4 +33,6 @@ void params_sal_report(const sal_t *s, int16_t done, motor_t *m, const tuning_t 
                        foc_gains_t *g);
 /* After the HFI tracking test: the logged estimate per start offset. */
 void params_hfi_report(const sal_t *s, int16_t done);
+/* HFI's learned error map (cos / sin 2, 4 theta, Q15 rad), n samples. */
+void params_print_hfimap(const int16_t hc[4], uint32_t n);
 #endif

@@ -67,11 +67,26 @@ typedef struct {
     int16_t hf_amp;                     /* |hd| low-passed */
     int32_t hf_inv;                     /* 2^24 / hf_amp (slow), 0 if too small */
     int32_t pol_p, pol_m;               /* start: sum |hd| at +i_pol, at -i_pol */
+    /* HFI's error against the rotor's position (the saliency changes with
+     * it): hc, cos / sin of 2 and 4 theta (Q15 of 1 rad), subtracted
+     * from its angle error; learned by the main loop from ha, the
+     * difference to the back-EMF observer's error times cos / sin n theta,
+     * summed while both see the rotor (hn samples; h_learn). h_req: the
+     * main loop asks for the sums (snapshot hs, hsn; ha cleared). */
+    int16_t hc[4];
+    int16_t tr[4];                      /* this sample's cos / sin 2, 4 theta */
+    int32_t ha[4], hs[4];
+    uint16_t hn, hsn;
+    uint16_t h_learn;
+    volatile uint16_t h_req;
+    uint16_t hf_mix;                    /* leaving HFI: 0 .. 256, the back-EMF's share */
     /* speed loop */
     pi_t pis;
     uint16_t tick, phase_ticks;
     int32_t spd_ref;                    /* speed loop reference, Hz << 16, ramped to the request */
     int32_t spd_flt;                    /* spd_ref through the prefilter, Hz << 16 */
+    int16_t wr[32];                     /* the speed estimate at 1 kHz, for the average */
+    uint16_t wr_i;                      /* over the cogging period below 30 Hz */
     int16_t iq_dist;                    /* added to the speed loop's output, unseen by
                                          * it: a load step for the autotuner */
     int16_t speed_hz;                   /* output: estimated / ramp speed */

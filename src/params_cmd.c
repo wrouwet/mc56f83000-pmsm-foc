@@ -231,6 +231,16 @@ void params_hfi_report(const sal_t *s, int16_t done)
     }
 }
 
+void params_print_hfimap(const int16_t hc[4], uint32_t n)
+{
+    printf("HFI error map (deg, cos/sin 2, 4 theta):");
+    for (uint16_t k = 0; k < 4; k++) {
+        printf(" ");
+        print_f((float)hc[k] * (180.0f / 3.14159265f / 32768), 2);
+    }
+    printf(" | %lu samples\n", (unsigned long)n);
+}
+
 void params_spd_report(const spdtest_t *s, const motor_t *m)
 {
     inertia_result_t r;

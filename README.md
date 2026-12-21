@@ -10,7 +10,7 @@ It does what NXP's motor-control example for this board (user guide
 UG10256) demonstrates, in its own code: scalar (V/f) control, current FOC,
 and sensorless speed FOC with a back-EMF observer. At power-up it starts a
 **demo** that runs the motor through a speed profile forever, in both
-directions, plays a tune on it (Ode to Joy, every note a speed), and
+directions (from 10 Hz el, on high-frequency injection, up to 120 Hz), plays a tune on it (Ode to Joy, every note a speed), and
 restarts by itself after a fault.
 
 It is tuned for the **Linix 45ZWN24-40** motor (24 V, 2 pole pairs) that
@@ -285,6 +285,33 @@ frequency, 3.4-3.7 Hz on both the back-EMF observer and HFI: real) and,
 on HFI only, parts at 2 and 4 times (2.5 and 1.3 Hz: the saliency changes
 with the rotor's position, about +-3.6 degrees of angle error). A 3.5 V
 injection didn't change them (not the inverter's dead time).
+
+Three refinements, all running in the background:
+- **HFI's error map, learned.** While HFI runs and the back-EMF also sees
+  the rotor (12-30 Hz: the demo's 10 and 20 Hz segments and every start),
+  the fast loop sums the difference of the two angle errors times cos and
+  sin of 2 and 4 theta; every 0.4 s the main loop integrates it into a
+  correction that HFI subtracts from its error. Not 6 theta: the cogging's
+  real motion at 6 f reaches the two estimators differently, and learning
+  it wandered. It settles in a few minutes of the demo at about 3-5
+  degrees (cos/sin 2 theta) and under 2 degrees (4 theta). `a` (adaptation
+  off) clears it.
+- **The handover from HFI to the back-EMF** blends the two errors over
+  25 ms with the injection still on: switching in one tick lost the angle
+  twice in a 4 min soak (stall faults); blended, 0 in 10 min.
+- **The speed loop below 30 Hz** sees the speed averaged over one cogging
+  period, at most 8 ms (17 ms at 10 Hz cost the loop its margin: it rang
+  at 15 Hz).
+
+| HFI, speed estimate | before | map + averaging |
+|---|---|---|
+| 20 Hz: 2 f / 4 f ripple | 2.5-3.6 / 1.1-1.3 Hz | 0.49 / 0.47 Hz |
+| 20 Hz: iq noise (sd) | 115-123 mA | 11 mA |
+| 10 Hz: iq noise (sd) | 115-141 mA | 67 mA |
+| 10 Hz: speed sd | 6.2-6.4 Hz | 6.0 Hz |
+
+The 6 f part (4.6-4.9 Hz) is the cogging itself, now left to the rotor
+instead of fought with current.
 
 **The song.** After the 80 Hz segment the demo plays Ode to Joy: every note
 is a step of the speed reference (no ramp, with fractional Hz so the notes
