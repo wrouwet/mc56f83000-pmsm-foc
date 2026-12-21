@@ -7,6 +7,7 @@
 #include "ident.h"
 #include "inertia.h"
 #include "autotune.h"
+#include "startup.h"
 
 void params_print(const motor_t *m, const foc_gains_t *g);
 /* Ke from the observer's back-EMF (Q15 of FOC_U_SCALE) at hz electrical. */
@@ -22,4 +23,6 @@ void params_spd_report(const spdtest_t *s, const motor_t *m);
 void params_print_jlive(const jlive_t *j, const motor_t *m, int adapt);
 /* The autotuner: its state, the parameters in use and the last probe. */
 void params_print_autotune(const autotune_t *a, float os_max);
+/* The start-up parameters in use (merge_hz: the switch-over speed). */
+void params_print_startup(const startup_t *s, int16_t merge_hz);
 #endif

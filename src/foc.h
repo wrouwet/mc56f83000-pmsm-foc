@@ -11,6 +11,7 @@
 #define FOC_F_SCALE     400.0           /* Hz electrical */
 #define FOC_TS          0.0001          /* fast loop: 10 kHz */
 #define FOC_ALIGN_TICKS 3000            /* 0.3 s */
+#define FOC_RAMP_HZ_PER_S 80            /* start-up ramp and speed reference ramp */
 
 /* FOC_BENCH: current loops only, angle 0, references set by the caller
  * (frequency response and step tests at standstill, d axis). */
@@ -25,6 +26,7 @@ typedef struct {
     uint16_t kind;
     foc_gains_t g;                      /* from foc_gains_compute, copied by foc_init */
     int16_t speed_req_hz;               /* input: electrical Hz */
+    uint16_t speed_req_frac;            /* input: its fraction, 1/65536 Hz (the demo's song) */
     int16_t udc;                        /* input: DC-bus ADC result (0..32760) */
     /* angle and frequency of the open-loop ramp */
     uint32_t th_ol;                     /* 32-bit electrical angle */

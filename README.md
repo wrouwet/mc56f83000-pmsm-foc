@@ -10,7 +10,8 @@ It does what NXP's motor-control example for this board (user guide
 UG10256) demonstrates, in its own code: scalar (V/f) control, current FOC,
 and sensorless speed FOC with a back-EMF observer. At power-up it starts a
 **demo** that runs the motor through a speed profile forever, in both
-directions, and restarts by itself after a fault.
+directions, plays a tune on it (Ode to Joy, every note a speed), and
+restarts by itself after a fault.
 
 It is tuned for the **Linix 45ZWN24-40** motor (24 V, 2 pole pairs) that
 comes with the FRDM-MC-LVPMSM kits.
@@ -67,6 +68,7 @@ The console prints a status line five times a second while the motor runs:
 | `w` | speed step test (running sensorless at a steady 40-80 Hz): +40 Hz and back without the reference ramp, logged at 1 kHz, with an inertia estimate from the steps; `tools/speed_report.py uart.log` gives overshoot, settling time and IAE |
 | `a` | live inertia adaptation and autotuning of the speed loop on (default) / off |
 | `u` | autotune the speed loop again, from the values in use |
+| `l` | log the next start (stopped; then `r`): speed estimate and iq reference at 1 kHz for 1.5 s from the end of the alignment |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
 
 SW2 on the EVK starts and stops the motor.
@@ -107,10 +109,14 @@ start-up and in every non-running state.
   -e_gamma/e_delta; a tracking observer (PI, 70 Hz) turns it into speed and
   angle.
 - Start-up: current offsets measured with the outputs off; rotor aligned
-  with 1 A on the d axis (0.3 s); open-loop current-controlled ramp (1.2 A)
-  to 45 Hz electrical with the tracking observer's speed preloaded; once the
-  observer's angle error stays below 0.25 rad, control blends to the
-  observer's angle over 0.2 s and the speed PI loop (1 kHz) takes over.
+  on the d axis (0.3 s); open-loop current-controlled ramp (1.2 A until
+  the load is known, see below) to 45 Hz electrical with the tracking
+  observer's speed preloaded; once the back-EMF is on the observer's delta
+  axis and its angle error stays below 0.25 rad, control blends to the
+  observer's angle over 0.2 s and the speed PI loop (1 kHz) takes over,
+  its integral starting from the start current's part on the observer's q
+  axis (the torque current). No lock within 1 s at the switch-over speed
+  is a stall.
 - Scalar mode: V/f with boost.
 
 Motor data (Rs 0.55 ohm, Ld 0.403 mH, Lq 0.512 mH, Ke 0.0154 V s/rad, 2 pole
@@ -157,6 +163,21 @@ time the fast loop leaves over:
 3. The inertia, live, and the speed PI from it (below).
 4. The speed PI's shape, by the autotuner (below), over the whole speed
    range the observer covers.
+5. The start current (`src/startup.c`): 3 times the load current the live
+   model expects at the switch-over speed (friction and the ramp's
+   acceleration), at least 15 % of iq_max; a failed start raises a floor
+   under it by 1.5 times. Here 0.38 A instead of the default 1.2 A.
+
+**Start-up, measured** (command `l`). With 1.2 A the rotor sits up to 90
+degrees from the ramp's angle, and the observer, starting from that angle,
+could stay 90 degrees or more off: its angle error was taken as 0 when the
+back-EMF wasn't on the delta axis, so it never converged and the lock test
+passed anyway. At the switch the whole 1.2 A became torque: 45 -> 139 Hz.
+Now the error saturates towards the rotor there, the lock needs the
+back-EMF on the delta axis, and the speed loop starts from the torque
+current (0.08 A of the 1.2 A); the start to 65 Hz peaks at 69.6 Hz. With
+the learned 0.38 A the speed loop starts at 0.11 A against a load of
+0.125 A and follows the ramp without a dip or bump.
 
 **Live inertia estimate** (`src/inertia.c`). While the motor runs on the
 observer, the fast loop queues the speed estimate and the q current
@@ -211,6 +232,13 @@ The inertia from the step test's integral method and from the live
 estimate agree (2.48 and 2.49 x 10^-6 kg m^2 with the measured Ke of
 14.4 mV s/rad).
 
+**The song.** After the 80 Hz segment the demo plays Ode to Joy: every note
+is a step of the speed reference (no ramp, with fractional Hz so the notes
+are in tune), and the motor's tone follows its speed. C is 60 Hz el; the
+tune spans G 45 to G 90 Hz. A repeated note is struck again by a 50 ms dip
+a whole tone down. Measured: the held notes within 0.4 cents, each step
+within 1 Hz in about 15 ms.
+
 ## Measured (Linix 45ZWN24-40, no load, 24.6 V)
 
 | | |
@@ -219,7 +247,7 @@ estimate agree (2.48 and 2.49 x 10^-6 kg m^2 with the measured Ke of
 | Phase current at constant speed | 0.2 A (40 Hz el) to 0.4 A (120 Hz el) peak |
 | Back-EMF seen by the observer | 4.7 V at 50 Hz el, 7.5 V at 80 Hz el |
 | Fast loop | 3070-3260 of the 10 000 cycles per PWM period (31-33 % CPU at 100 MHz) |
-| Code size | about 23.8 K words, 9.3 K of them run from program RAM |
+| Code size | about 26.9 K words; main.c, foc.c and the core kernels run from program RAM |
 
 ## Current-loop benchmark (the metrics of TI's SPRACL1B)
 

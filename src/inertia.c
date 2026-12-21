@@ -144,6 +144,14 @@ int jl_gains(jlive_t *j, float f_hz, float ki_ratio, int32_t *kp, int32_t *ki)
     return *kp >= 1 && *ki >= 1;
 }
 
+float jl_load(const jlive_t *j, float f_hz, float df_hz_s)
+{
+    if (!j->a_used)
+        return 0;
+    float iq = j->theta[1] + j->theta[2] * f_hz * 0.01f + j->a_used * df_hz_s * 0.001f;
+    return iq > 0 ? iq : 0;
+}
+
 float jl_inertia(const jlive_t *j, const motor_t *m)
 {
     /* a_A = 2 pi J / (pp Kt), Kt = 1.5 pp Ke */

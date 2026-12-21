@@ -12,8 +12,7 @@
 /* The motor-dependent gains are in f->g (motor_params.c). */
 #define TH_PER_W 5243                   /* FOC_F_SCALE * Ts * 2^32 / 2^15 */
 
-/* Start-up and speed loop */
-#define RAMP_HZ_PER_S   80
+/* Scalar mode */
 #define U_BOOST         VOLTS(1.0)
 #define V_PER_HZ        VOLTS(0.12)
 
@@ -104,6 +103,7 @@ void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
     f->f_ol = 0;
     f->spd_ref = f->spd_flt = 0;
     f->iq_dist = 0;
+    f->speed_req_frac = 0;
     pi_init(&f->pid, g->kp_d, g->ki_d);
     f->cpd = (dsp_pi_t){g->kp_d, g->ki_d, 0, 0, 0, 0, 0};
     f->cpq = (dsp_pi_t){g->kp_q, g->ki_q, 0, 0, 0, 0, 0};
@@ -170,6 +170,16 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
         err = q > 16384 ? 16384 : q < -16384 ? -16384 : (int16_t)q;
         if (f->w_est < 0)
             err = (int16_t)-err;
+    } else if (f->eg > VOLTS(0.3) || f->eg < -VOLTS(0.3)) {
+        /* The back-EMF not on the delta axis: the estimate is 90 degrees
+         * or more off (at the start, the ramp's angle the estimate starts
+         * from leads the rotor's by up to 90 degrees with a large start
+         * current). The error saturates towards the rotor (-e_gamma has the
+         * sign of the angle error at any angle); with err = 0 here the
+         * estimate stayed off and the lock test below passed anyway. */
+        err = f->eg > 0 ? -16384 : 16384;
+        if (f->w_est < 0)
+            err = (int16_t)-err;
     }
     f->th_err = err;
     if (!f->sensorless && f->kind != FOC_OPENLOOP) {
@@ -233,7 +243,7 @@ void foc_update(foc_t *f)
 {
     int16_t lim = (int16_t)(((int32_t)f->udc * 29491) >> 15);    /* 0.9 Udc / sqrt 3 */
     int16_t target = f->speed_req_hz;
-    int32_t step = (int32_t)RAMP_HZ_PER_S * 65536 / 10000;
+    int32_t step = (int32_t)FOC_RAMP_HZ_PER_S * 65536 / 10000;
     uint16_t th, dth = 0;                                       /* this sample's angle, one tick of it */
     f->lim = lim;
 
@@ -311,15 +321,27 @@ void foc_update(foc_t *f)
             if (f->kind == FOC_SENSORLESS) {
                 int16_t hz = (int16_t)(f->f_ol >> 16);
                 int16_t e = f->th_err < 0 ? (int16_t)-f->th_err : f->th_err;
-                if ((hz >= f->g.merge_hz || hz <= -f->g.merge_hz) && e < 8192)   /* 0.25 rad */
+                /* Locked: the back-EMF on the delta axis and the angle
+                 * error below 0.25 rad, for 10 ms. */
+                if ((hz >= f->g.merge_hz || hz <= -f->g.merge_hz) && f->inv_bemf && e < 8192)
                     f->locked++;
                 else
                     f->locked = 0;
+                /* The ramp at the switch-over speed and no lock for 1 s:
+                 * the rotor isn't following, or the observer can't see it. */
+                if ((hz >= f->g.merge_hz + 5 || hz <= -f->g.merge_hz - 5) && ++f->stall_ticks > 10000)
+                    f->stalled = 1;
                 if (f->locked > 100) {
                     f->sensorless = 1;
                     f->blend = 0;
+                    f->stall_ticks = 0;
                     f->th_off = (int16_t)((uint16_t)(f->th_ol >> 16) - (uint16_t)(f->th_est >> 16));
-                    f->pis.integ = (int32_t)f->iq_ref << 12;
+                    /* The speed loop's integral from the start current's
+                     * part on the observer's q axis: the torque current,
+                     * what the load takes. Most of a large start current
+                     * is on the rotor's d axis; starting from all of it
+                     * made a torque step at the switch (45 -> 139 Hz). */
+                    f->pis.integ = ((int32_t)f->iq_ref * foc_cos((uint16_t)f->th_off)) >> 3;
                     f->spd_ref = f->spd_flt = f->f_ol;  /* the speed loop starts from here */
                 }
             }
@@ -345,11 +367,11 @@ void foc_update(foc_t *f)
                 f->stalled = 1;
             if (++f->tick >= 10) {                          /* speed loop, 1 kHz */
                 f->tick = 0;
-                /* The reference ramps to the request (RAMP_HZ_PER_S): a step
+                /* The reference ramps to the request (FOC_RAMP_HZ_PER_S): a step
                  * from 45 to 100 Hz right after the switch to the observer
                  * asked for full current while its angle was still being
                  * blended in, and the rotor was lost (stall). */
-                int32_t want = (int32_t)target << 16, rs = (int32_t)RAMP_HZ_PER_S * 65536 / 1000;
+                int32_t want = ((int32_t)target << 16) + f->speed_req_frac, rs = (int32_t)FOC_RAMP_HZ_PER_S * 65536 / 1000;
                 if (f->spd_ref < want - rs)
                     f->spd_ref += rs;
                 else if (f->spd_ref > want + rs)

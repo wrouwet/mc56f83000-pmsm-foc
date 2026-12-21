@@ -137,6 +137,18 @@ void params_print_autotune(const autotune_t *a, float os_max)
            a->band[0], a->band[1], a->band[2], a->rejected);
 }
 
+void params_print_startup(const startup_t *s, int16_t merge_hz)
+{
+    printf("start: current ");
+    print_f(s->i_start, 2);
+    printf(" A (%s", s->load > 0 ? "from the load " : "default");
+    if (s->load > 0)
+        print_f(s->load, 3);
+    printf("%s, floor ", s->load > 0 ? " A" : "");
+    print_f(s->i_floor, 2);
+    printf(" A) | switch-over %d Hz | %u starts, %u failed\n", merge_hz, s->starts, s->fails);
+}
+
 void params_spd_report(const spdtest_t *s, const motor_t *m)
 {
     inertia_result_t r;

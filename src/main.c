@@ -32,12 +32,38 @@
 #include "params_cmd.h"
 #include "inertia.h"
 #include "autotune.h"
+#include "startup.h"
 
-/* Demo profile: electrical Hz (0 = stopped) and duration in 0.2 s ticks. */
+/* Demo profile: electrical Hz (0 = stopped, SONG: the song below at the
+ * direction it runs in) and duration in 0.2 s ticks (the song: its own). */
+#define SONG 999
 static const struct { int16_t hz; uint16_t ticks; } demo[] = {
-    {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {0, 15},
+    {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {SONG, 0}, {0, 15},
     {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
 };
+
+/* The demo's song: Ode to Joy (Beethoven), every note a step of the speed
+ * reference. The motor's tone follows its speed, so the notes are speeds:
+ * C at 60 Hz el, the tune spans G 45 to G 90 Hz. A note repeated is struck
+ * again by a short dip a whole tone down. Semitones from C, length in
+ * eighths. */
+#define SONG_C_HZ       60.0f
+#define SONG_8TH_MS     200
+#define SONG_DIP_MS     50
+static const int8_t song[][2] = {
+    {4, 2}, {4, 2}, {5, 2}, {7, 2}, {7, 2}, {5, 2}, {4, 2}, {2, 2},
+    {0, 2}, {0, 2}, {2, 2}, {4, 2}, {4, 3}, {2, 1}, {2, 4},
+    {4, 2}, {4, 2}, {5, 2}, {7, 2}, {7, 2}, {5, 2}, {4, 2}, {2, 2},
+    {0, 2}, {0, 2}, {2, 2}, {4, 2}, {2, 3}, {0, 1}, {0, 4},
+    {2, 2}, {2, 2}, {4, 2}, {0, 2}, {2, 2}, {4, 1}, {5, 1}, {4, 2}, {0, 2},
+    {2, 2}, {4, 1}, {5, 1}, {4, 2}, {2, 2}, {0, 2}, {2, 2}, {-5, 4},
+    {4, 2}, {4, 2}, {5, 2}, {7, 2}, {7, 2}, {5, 2}, {4, 2}, {2, 2},
+    {0, 2}, {0, 2}, {2, 2}, {4, 2}, {2, 3}, {0, 1}, {0, 4},
+};
+#define N_SONG (sizeof song / sizeof song[0])
+/* 2^(n / 12), n = -5 .. 7 */
+static const float semitone[] = {0.74915f, 0.79370f, 0.84090f, 0.89090f, 0.94387f, 1.0f, 1.05946f,
+                                 1.12246f, 1.18921f, 1.25992f, 1.33484f, 1.41421f, 1.49831f};
 #define N_DEMO (sizeof demo / sizeof demo[0])
 #ifndef DEMO_AUTOSTART
 #define DEMO_AUTOSTART 1        /* make CFLAGS=-DDEMO_AUTOSTART=0: outputs stay off at boot */
@@ -65,11 +91,21 @@ static uint16_t commissioned, ident_auto, ident_tries;
  * the autotuner). */
 static spdtest_t spd;
 static volatile uint16_t spd_on, spd_done, spd_auto;
+/* Start log (command l, then r): speed estimate and iq reference at 1 kHz
+ * from the end of the alignment, in the step test's buffer. */
+static volatile uint16_t slog_on, slog_idx, slog_sw, slog_div, slog_done;
 /* Live inertia estimate and the speed loop autotuner (always running;
  * with adapt, the speed gains follow them). */
 static jlive_t jl;
 static autotune_t at;
 static uint16_t adapt = 1;
+/* Start-up parameters from the live model (startup.h); start_new: set by
+ * the fast loop at each sensorless start. */
+static startup_t su;
+static volatile uint16_t start_new;
+/* The song's next speed (Hz << 16), applied as a step by the fast loop. */
+static volatile int32_t song_ref;
+static volatile uint16_t song_new;
 
 /* ---- Limits ---- */
 #define I_TRIP_A        4.0             /* phase current trip (software) */
@@ -443,6 +479,8 @@ __attribute__((interrupt)) void __vec_30(void)
         } else if (calib_n == 256) {
             foc_init(&foc, mode == MODE_SCALAR ? FOC_SCALAR
                          : mode == MODE_FOC_OPENLOOP ? FOC_OPENLOOP : FOC_SENSORLESS, &gains);
+            if (mode == MODE_FOC_SENSORLESS)
+                start_new = 1;
             timer = 0;
             state = ST_ALIGN;
             pwm_outputs(1);
@@ -450,6 +488,12 @@ __attribute__((interrupt)) void __vec_30(void)
         break;
     case ST_ALIGN:
     case ST_RUN: {
+        if (song_new) {
+            song_new = 0;
+            speed_req_hz = (int16_t)(song_ref >> 16);
+            foc.speed_req_frac = (uint16_t)song_ref;
+            foc.spd_ref = song_ref;                 /* a step: no reference ramp */
+        }
         foc.speed_req_hz = speed_req_hz;
         foc.udc = udc;
         foc_update(&foc);
@@ -460,6 +504,17 @@ __attribute__((interrupt)) void __vec_30(void)
         }
         if (state == ST_ALIGN && ++timer >= FOC_ALIGN_TICKS)
             state = ST_RUN;
+        if (slog_on && state == ST_RUN && ++slog_div >= 10) {
+            slog_div = 0;
+            if (foc.sensorless && !slog_sw)
+                slog_sw = slog_idx;
+            spd.w[slog_idx] = foc.w_filt;
+            spd.iq[slog_idx] = foc.iq_ref;
+            if (++slog_idx >= SPD_N) {
+                slog_on = 0;
+                slog_done = 1;
+            }
+        }
         t_speed = foc.speed_hz;
         if (foc.stalled)
             fault(F_STALL);
@@ -574,18 +629,79 @@ static void status(void)
     t_udc_min = 32767;
 }
 
+/* Song player (main loop): note i, its start; dip: the re-strike before a
+ * repeated note is under way. */
+static uint16_t song_on, song_i, song_dip;
+static int16_t song_sign;
+static uint32_t song_next;
+
+static void song_set(float hz)
+{
+    int32_t r = (int32_t)(hz * 65536.0f + 0.5f);
+    song_ref = song_sign < 0 ? -r : r;
+    song_new = 1;
+}
+
+static void song_note(void)
+{
+    song_set(SONG_C_HZ * semitone[song[song_i][0] + 5]);
+    uint32_t ms = (uint32_t)song[song_i][1] * SONG_8TH_MS;
+    song_dip = song_i + 1 < N_SONG && song[song_i + 1][0] == song[song_i][0];
+    song_next += (song_dip ? ms - SONG_DIP_MS : ms) * (CORE_HZ / 1000);
+}
+
+static void song_start(void)
+{
+    song_sign = speed_req_hz < 0 ? -1 : 1;
+    song_i = 0;
+    song_next = cycles();
+    song_on = 1;
+    song_note();
+    if (!slog_on && !slog_done) {
+        slog_idx = slog_sw = slog_div = 0;      /* log its first 1.5 s */
+        slog_on = 1;
+    }
+}
+
+/* 1 while it plays; at the end, back to a whole-Hz request. */
+static int song_tick(int run)
+{
+    if (!song_on)
+        return 0;
+    if (!run) {
+        song_on = 0;
+        song_ref = (int32_t)speed_req_hz << 16;
+        song_new = 1;
+        return 0;
+    }
+    if ((int32_t)(cycles() - song_next) < 0)
+        return 1;
+    if (song_dip) {
+        song_dip = 0;
+        int16_t k = song[song_i][0] + 5 - 2;
+        song_set(SONG_C_HZ * semitone[k < 0 ? 0 : k]);
+        song_next += SONG_DIP_MS * (CORE_HZ / 1000);
+        return 1;
+    }
+    if (++song_i >= N_SONG)
+        return song_tick(0);
+    song_note();
+    return 1;
+}
+
 int main(void)
 {
     board_init();
     DSC_REG16(SIM_PCE0) |= PCE0_GPIOF_BIT;
     printf("\npmsm-foc: Linix 45ZWN24-40 on FRDM-MC-LVPMSM, 10 kHz PWM\n");
     printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status, i identify, p params,\n"
-           "          w speed step test, a adaptation on/off, u autotune again\n");
+           "          w speed step test, a adaptation on/off, u autotune again, l log the next start\n");
     motor = MOTOR_LINIX_45ZWN24_40;
     tuning = TUNING_DEFAULT;
     jl_init(&jl);
     tune_init(&at, tuning.ki_ratio, tuning.sp_weight);
     tune_start(&at);
+    st_init(&su, &tuning);
     const char *e = foc_gains_compute(&gains, &motor, &tuning);
     if (e) {
         printf("default gains out of range: %s; stopped\n", e);
@@ -723,10 +839,18 @@ int main(void)
                 printf("speed step test: run sensorless at a steady 40-80 Hz el first\n");
             }
             break;
+        case 'l':
+            if (state == ST_STOP && !spd_on) {
+                slog_idx = slog_sw = slog_div = 0;
+                slog_on = 1;
+                printf("start log armed: r to start\n");
+            }
+            break;
         case 'p':
             params_print(&motor, &gains);
             params_print_jlive(&jl, &motor, adapt);
             params_print_autotune(&at, tuning.os_max);
+            params_print_startup(&su, gains.merge_hz);
             printf("speed PI in use: kp %ld ki %ld zf %d b %d\n", (long)foc.g.kp_speed,
                    (long)foc.g.ki_speed, foc.g.spd_zf, foc.g.spd_b);
             /* Ke from the observer while it runs (diagnostic only). */
@@ -773,6 +897,16 @@ int main(void)
             }
             spd_done = 0;
         }
+        if (slog_done) {
+            slog_done = 0;
+            printf("START sw %u N %u\nSPDW", slog_sw, SPD_N);
+            for (uint16_t k = 0; k < SPD_N; k++)
+                printf(" %d", spd.w[k]);
+            printf("\nSPDIQ");
+            for (uint16_t k = 0; k < SPD_N; k++)
+                printf(" %d", spd.iq[k]);
+            printf("\nSPD END\n");
+        }
         if (ident_done) {
             int16_t d = ident_done;
             ident_done = 0;
@@ -801,6 +935,8 @@ int main(void)
             demo_left = 10;                         /* demo resumes after 2 s */
         }
         jl_process(&jl);
+        if (song_on && !song_tick(demo_on && state == ST_RUN))
+            demo_left = 1;                          /* the song is over: the profile goes on */
         if ((int32_t)(cycles() - next) >= 0) {
             next += CORE_HZ / 5;
             /* The speed PI from the live inertia estimate: written while
@@ -814,6 +950,32 @@ int main(void)
                 foc.g.ki_speed = ki;
                 foc.g.spd_zf = speed_zf(kp, ki);
                 foc.g.spd_b = (int16_t)(at.b * 256 + 0.5f);
+            }
+            /* Start-up from the live model while stopped; a start counts
+             * as good after 1 s on the speed loop, as failed at a stall
+             * before that. */
+            static uint16_t start_watch;
+            if (state == ST_STOP && adapt)
+                st_update(&su, &jl, &tuning, &gains);
+            if (start_new) {
+                start_new = 0;
+                start_watch = 1;
+            } else if (start_watch) {
+                if (state == ST_RUN && foc.blend >= 2048) {
+                    if (++start_watch > 5) {
+                        st_result(&su, 1, &tuning);
+                        start_watch = 0;
+                    }
+                } else if (state == ST_FAULT) {
+                    if (faults & F_STALL) {
+                        st_result(&su, 0, &tuning);
+                        printf("start failed: ");
+                        params_print_startup(&su, gains.merge_hz);
+                    }
+                    start_watch = 0;
+                } else if (state == ST_STOP) {
+                    start_watch = 0;
+                }
             }
             /* Ke from the observer's back-EMF at a steady speed well above
              * the switch-over (about 10 s average): only the inertia in
@@ -839,7 +1001,7 @@ int main(void)
             else
                 steady = 0;
             int16_t base = speed_req_hz, mag = base < 0 ? (int16_t)-base : base;
-            if (adapt && at.state == AT_RUN && steady >= 4 && mag >= 30 && mag <= 120 &&
+            if (adapt && at.state == AT_RUN && steady >= 4 && !slog_on && !slog_done && !song_on && mag >= 30 && mag <= 120 &&
                 (!demo_on || demo_left >= 10)) {
                 tune_probe(&spd, base, 120);
                 spd_auto = 1;
@@ -862,7 +1024,15 @@ int main(void)
                     demo_i = (uint16_t)((demo_i + 1) % N_DEMO);
                     demo_left = demo[demo_i].ticks;
                     int16_t hz = demo[demo_i].hz;
-                    if (hz == 0) {
+                    if (hz == SONG) {
+                        if (state == ST_RUN && foc.blend >= 2048 && !spd_on) {
+                            printf("demo: Ode to Joy\n");
+                            song_start();
+                            demo_left = 0xFFFF;         /* until the song is over */
+                        } else {
+                            demo_left = 1;
+                        }
+                    } else if (hz == 0) {
                         stop();
                     } else {
                         if ((hz < 0) != (prev < 0) && state != ST_STOP)
@@ -875,8 +1045,8 @@ int main(void)
                     }
                 }
             }
-            if (state == ST_RUN || state == ST_ALIGN || state == ST_FAULT)
-                status();
+            if ((state == ST_RUN || state == ST_ALIGN || state == ST_FAULT) && !song_on)
+                status();                           /* not in the song: its timing */
         }
     }
 }

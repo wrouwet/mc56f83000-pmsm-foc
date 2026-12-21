@@ -44,6 +44,9 @@ void jl_process(jlive_t *j);
  * from it, kp = 2 ws a, ki = ki_ratio ws^2 a for ws = 2 pi f_hz (returns 1
  * and sets kp, ki in the foc_gains_t units). */
 int jl_gains(jlive_t *j, float f_hz, float ki_ratio, int32_t *kp, int32_t *ki);
+/* The current (A) the fitted model expects at f_hz (> 0) while accelerating
+ * at df_hz_s: friction, load and acceleration; 0 if not valid yet. */
+float jl_load(const jlive_t *j, float f_hz, float df_hz_s);
 /* kg m^2 from a (0 if not valid yet). */
 float jl_inertia(const jlive_t *j, const motor_t *m);
 
