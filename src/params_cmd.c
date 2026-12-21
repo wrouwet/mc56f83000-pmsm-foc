@@ -241,6 +241,16 @@ void params_print_hfimap(const int16_t hc[4], uint32_t n)
     printf(" | %lu samples\n", (unsigned long)n);
 }
 
+void params_print_cogging(const int16_t cf[4], uint32_t n)
+{
+    printf("cogging feedforward (mA, cos/sin 6, 12 theta):");
+    for (uint16_t k = 0; k < 4; k++) {
+        printf(" ");
+        print_f((float)cf[k] * (float)FOC_I_SCALE * 1000 / 32768, 1);
+    }
+    printf(" | %lu samples\n", (unsigned long)n);
+}
+
 void params_spd_report(const spdtest_t *s, const motor_t *m)
 {
     inertia_result_t r;

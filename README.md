@@ -69,6 +69,8 @@ The console prints a status line five times a second while the motor runs:
 | `a` | live inertia adaptation and autotuning of the speed loop on (default) / off |
 | `u` | autotune the speed loop again, from the values in use |
 | `h` | saliency test (stops the motor first): rotor aligned (90 degrees further each run), then +-2 V at 5 kHz along 36 angles; L(theta), Ld, Lq and the rotor's d axis; about 1 s |
+| `g` | cogging feedforward off / on (kept while off) |
+| `<` / `>` | speed request by 1 Hz |
 | `j` | HFI test (stopped): rotor aligned at 90 degrees, the HFI estimate started 60/-60/30/-30/85 degrees off (0.3 s each), then the polarity test from 0 and from 180 degrees |
 | `l` | log 1.5 s while running, or the next start (stopped; then `r`): speed estimate and iq reference at 1 kHz for 1.5 s from the end of the alignment |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
@@ -312,6 +314,26 @@ Three refinements, all running in the background:
 
 The 6 f part (4.6-4.9 Hz) is the cogging itself, now left to the rotor
 instead of fought with current.
+
+**Cogging feedforward, learned** (`g` switches it off and on). At a crawl
+(0.5-2.5 Hz el: the demo's 2 Hz segments) the 10 Hz speed loop is fast
+compared with the cogging (6 periods per electrical turn, 12 Hz), so its
+output carries the cogging torque, inverted. The fast loop sums that
+output times cos and sin of 6 and 12 theta; every 0.4 s the main loop
+integrates it into a q current feedforward by angle, until the speed
+loop's own output has no cogging left. It settles at about 210 mA at
+6 theta and 70 mA at 12 theta (the friction current is 0.1 A) in a few
+demo cycles, the same in both directions. It fades out by 10 Hz.
+
+| speed estimate sd (one run each) | feedforward off | on |
+|---|---|---|
+| +2 Hz | 7.4 Hz (6 f: 1.6 Hz) | 4.6 Hz (6 f: 0.6 Hz) |
+| -2 Hz | 6.2 Hz | 3.5 Hz |
+| +5 Hz | 8.5 Hz | 5.4 Hz |
+| +10 Hz | 6.1 Hz | 5.9 Hz (no better; other ripple grew) |
+
+The iq noise grows (98 -> 131 mA at 2 Hz): the feedforward is the
+current that cancels the cogging.
 
 **The song.** After the 80 Hz segment the demo plays Ode to Joy: every note
 is a step of the speed reference (no ramp, with fractional Hz so the notes

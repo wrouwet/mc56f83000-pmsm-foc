@@ -80,6 +80,16 @@ typedef struct {
     uint16_t h_learn;
     volatile uint16_t h_req;
     uint16_t hf_mix;                    /* leaving HFI: 0 .. 256, the back-EMF's share */
+    /* Cogging: cf, the q current for cos / sin 6 and 12 theta (Q15 of
+     * FOC_I_SCALE), added to the speed loop's output (fading out by
+     * 10 Hz); learned by the main loop from ca, the speed PI's output
+     * times cos / sin n theta, summed at a crawl (0.5 .. 2.5 Hz, the
+     * speed loop much faster than the cogging; cn samples, c_learn),
+     * snapshot cs, csn with the HFI map's (h_req). */
+    int16_t cf[4];
+    int32_t ca[4], cs[4];
+    uint16_t cn, csn;
+    uint16_t c_learn;
     /* speed loop */
     pi_t pis;
     uint16_t tick, phase_ticks;

@@ -118,6 +118,9 @@ void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
     f->hn = 0;
     f->h_req = 0;
     f->hf_mix = 0;
+    for (uint16_t k = 0; k < 4; k++)
+        f->ca[k] = 0;                   /* cf, c_learn: kept (the main loop's) */
+    f->cn = 0;
     pi_init(&f->pid, g->kp_d, g->ki_d);
     f->cpd = (dsp_pi_t){g->kp_d, g->ki_d, 0, 0, 0, 0, 0};
     f->cpq = (dsp_pi_t){g->kp_q, g->ki_q, 0, 0, 0, 0, 0};
@@ -411,6 +414,12 @@ void foc_update(foc_t *f)
         }
         f->hsn = f->hn;
         f->hn = 0;
+        for (uint16_t k = 0; k < 4; k++) {
+            f->cs[k] = f->ca[k];
+            f->ca[k] = 0;
+        }
+        f->csn = f->cn;
+        f->cn = 0;
         f->h_req = 0;
     }
     uint16_t dth_obs = (uint16_t)(((int32_t)f->w_est * TH_PER_W) >> 16);
@@ -603,6 +612,31 @@ void foc_update(foc_t *f)
                     if (f->pis.integ < (lo << 12))
                         f->pis.integ = lo << 12;
                     iq = ((f->g.kp_speed * e) >> 4) + (f->pis.integ >> 12);
+                }
+                /* Cogging: learning from the PI's output at a crawl, and
+                 * the feedforward by angle (cos / sin 6 and 12 theta). */
+                int16_t c = f->c, sn = f->s;
+                int16_t c2 = (int16_t)(mul(c, c) - mul(sn, sn)), s2 = (int16_t)(2 * mul(sn, c));
+                int16_t c4 = (int16_t)(mul(c2, c2) - mul(s2, s2)), s4 = (int16_t)(2 * mul(s2, c2));
+                int16_t t[4];
+                t[0] = (int16_t)(mul(c4, c2) - mul(s4, s2));                /* 6 theta */
+                t[1] = (int16_t)(mul(s4, c2) + mul(c4, s2));
+                t[2] = (int16_t)(mul(t[0], t[0]) - mul(t[1], t[1]));        /* 12 theta */
+                t[3] = (int16_t)(2 * mul(t[1], t[0]));
+                int16_t w = f->speed_hz < 0 ? (int16_t)-f->speed_hz : f->speed_hz;
+                if (f->c_learn && f->spd_ref != 0 && sr <= 2 && w <= 10 && f->cn < 60000) {
+                    for (uint16_t k = 0; k < 4; k++)
+                        f->ca[k] += ((int32_t)iq * t[k]) >> 15;
+                    f->cn++;
+                }
+                /* Fading out by 10 Hz: it halved the cogging's ripple at
+                 * 2 Hz, cut it at 5 Hz, did nothing for it at 10 Hz and
+                 * added other ripple there. */
+                if (sr < 10) {
+                    int32_t ff = 0;
+                    for (uint16_t k = 0; k < 4; k++)
+                        ff += (int32_t)f->cf[k] * t[k];
+                    iq += ((ff >> 15) * (10 - sr)) / 10;
                 }
                 iq += f->iq_dist;
                 f->iq_ref = (int16_t)(iq > hi ? hi : iq < lo ? lo : iq);

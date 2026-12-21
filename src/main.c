@@ -39,8 +39,8 @@
  * direction it runs in) and duration in 0.2 s ticks (the song: its own). */
 #define SONG 999
 static const struct { int16_t hz; uint16_t ticks; } demo[] = {
-    {10, 15}, {20, 15}, {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {SONG, 0}, {0, 15},
-    {-10, 15}, {-20, 15}, {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
+    {2, 20}, {10, 15}, {20, 15}, {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {SONG, 0}, {0, 15},
+    {-2, 20}, {-10, 15}, {-20, 15}, {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
 };
 
 /* The demo's song: Ode to Joy (Beethoven), every note a step of the speed
@@ -112,6 +112,7 @@ static uint16_t adapt = 1;
 static startup_t su;
 /* HFI's error map, learned (hl_n: samples so far). */
 static uint32_t hl_n;
+static uint32_t cl_n;                       /* cogging feedforward: samples learned */
 static volatile uint16_t start_new;
 /* The song's next speed (Hz << 16), applied as a step by the fast loop. */
 static volatile int32_t song_ref;
@@ -720,16 +721,16 @@ int main(void)
     board_init();
     DSC_REG16(SIM_PCE0) |= PCE0_GPIOF_BIT;
     printf("\npmsm-foc: Linix 45ZWN24-40 on FRDM-MC-LVPMSM, 10 kHz PWM\n");
-    printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status, i identify, p params,\n"
+    printf("commands: r run, s stop, +/- speed (< > by 1 Hz), m mode, c clear fault, d demo, ? status, i identify, p params,\n"
            "          w speed step test, a adaptation on/off, u autotune again, l log 1.5 s (or the next start),\n"
-           "          h saliency test, j HFI test\n");
+           "          h saliency test, j HFI test, g cogging feedforward on/off\n");
     motor = MOTOR_LINIX_45ZWN24_40;
     tuning = TUNING_DEFAULT;
     jl_init(&jl);
     tune_init(&at, tuning.ki_ratio, tuning.sp_weight);
     tune_start(&at);
     st_init(&su, &tuning);
-    foc.h_learn = adapt;
+    foc.h_learn = foc.c_learn = adapt;
     const char *e = foc_gains_compute(&gains, &motor, &tuning);
     if (e) {
         printf("default gains out of range: %s; stopped\n", e);
@@ -760,7 +761,7 @@ int main(void)
         if (sw_prev && !sw)
             ch = state == ST_STOP ? 'r' : 's';
         sw_prev = sw;
-        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == 'm' || ch == 'i' || ch == 'w')) {
+        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == '<' || ch == '>' || ch == 'm' || ch == 'i' || ch == 'w')) {
             demo_on = 0;                                /* manual control */
             printf("demo off\n");
         }
@@ -867,13 +868,30 @@ int main(void)
                 printf("HFI test: stop first and clear faults (s, c)\n");
             }
             break;
+        case 'g': {
+            /* the cogging feedforward alone off / on (kept while off) */
+            static int16_t cf_off[4];
+            static uint16_t c_off;
+            c_off = !c_off;
+            for (uint16_t k = 0; k < 4; k++) {
+                if (c_off) {
+                    cf_off[k] = foc.cf[k];
+                    foc.cf[k] = 0;
+                } else {
+                    foc.cf[k] = cf_off[k];
+                }
+            }
+            foc.c_learn = !c_off && adapt;
+            printf("cogging feedforward %s\n", c_off ? "off" : "on");
+            break;
+        }
         case 'a':
             adapt = !adapt;
-            foc.h_learn = adapt;
+            foc.h_learn = foc.c_learn = adapt;
             if (!adapt) {
                 for (uint16_t k = 0; k < 4; k++)
-                    foc.hc[k] = 0;                  /* HFI's error map off */
-                hl_n = 0;
+                    foc.hc[k] = foc.cf[k] = 0;      /* HFI's error map, cogging off */
+                hl_n = cl_n = 0;
                 foc.g.kp_speed = gains.kp_speed;    /* back to the default gains */
                 foc.g.ki_speed = gains.ki_speed;
                 foc.g.spd_zf = gains.spd_zf;
@@ -910,6 +928,7 @@ int main(void)
             params_print_autotune(&at, tuning.os_max);
             params_print_startup(&su, gains.merge_hz);
             params_print_hfimap(foc.hc, hl_n);
+            params_print_cogging(foc.cf, cl_n);
             printf("speed PI in use: kp %ld ki %ld zf %d b %d\n", (long)foc.g.kp_speed,
                    (long)foc.g.ki_speed, foc.g.spd_zf, foc.g.spd_b);
             /* Ke from the observer while it runs (diagnostic only). */
@@ -926,6 +945,14 @@ int main(void)
         case '-':
             if (speed_req_hz > -120)
                 speed_req_hz -= 5;
+            break;
+        case '>':                                   /* 1 Hz steps */
+            if (speed_req_hz < 120)
+                speed_req_hz++;
+            break;
+        case '<':
+            if (speed_req_hz > -120)
+                speed_req_hz--;
             break;
         case 'm':
             if (state == ST_STOP)
@@ -1067,6 +1094,15 @@ int main(void)
                 hl_wait = 1;
             } else if (!foc.h_req) {
                 hl_wait = 0;
+                if (foc.csn >= 200) {                  /* of 400 a snapshot (1 kHz) */
+                    /* the PI's cogging current, integrated into the
+                     * feedforward (gain 0.5) */
+                    cl_n += foc.csn;
+                    for (uint16_t k = 0; k < 4; k++) {
+                        int32_t c = foc.cf[k] + foc.cs[k] / (int32_t)foc.csn;
+                        foc.cf[k] = (int16_t)(c > 2000 ? 2000 : c < -2000 ? -2000 : c);   /* 0.5 A */
+                    }
+                }
                 if (foc.hsn >= 1000) {
                     hl_n += foc.hsn;
                     for (uint16_t k = 0; k < 4; k++) {
