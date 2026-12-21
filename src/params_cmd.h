@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "motor_params.h"
 #include "ident.h"
+#include "inertia.h"
 
 void params_print(const motor_t *m, const foc_gains_t *g);
 /* Ke from the observer's back-EMF (Q15 of FOC_U_SCALE) at hz electrical. */
@@ -14,4 +15,8 @@ void params_print_ke(int16_t ed, int16_t hz);
  * from the default Lq / Ld ratio), update m and g. */
 void params_ident_report(const ident_t *s, int16_t done, motor_t *m, const tuning_t *t,
                          foc_gains_t *g);
+/* After a speed step test: print the log and the step's inertia estimate. */
+void params_spd_report(const spdtest_t *s, const motor_t *m);
+/* The live inertia estimate (adapt: the speed gains may follow it). */
+void params_print_jlive(const jlive_t *j, const motor_t *m, int adapt);
 #endif

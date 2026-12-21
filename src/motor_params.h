@@ -22,6 +22,9 @@ typedef struct {
     float iq_max, iq_regen;     /* A, motoring / braking limits */
     float kp_speed;             /* A per electrical Hz */
     float ki_speed;             /* A per electrical Hz per ms */
+    float f_speed_hz;           /* speed loop bandwidth (zeta = 1) once the
+                                 * live inertia estimate replaces kp_speed,
+                                 * ki_speed (inertia.c) */
 } tuning_t;
 
 /* The fixed-point values the fast loop and the observer use (Q15 of the

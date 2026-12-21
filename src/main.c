@@ -15,6 +15,10 @@
  *   r run   s stop   + / - speed   m mode   c clear fault   ? status
  *   i identify Rs and Ld at standstill (applied when plausible)
  *   p motor data, gains (and Ke while running sensorless)
+ *   w speed step test (running sensorless at 40-80 Hz): +40 Hz and back
+ *     without the reference ramp, logged (tools/speed_report.py), with an
+ *     inertia estimate from the steps
+ *   a live inertia estimate sets the speed-loop gains: on (default) / off
  *   d demo on/off: the default at power-up; runs a speed profile in
  *     sensorless FOC forever (both directions, with stops and restarts)
  *     and restarts 3 s after a fault. */
@@ -26,6 +30,7 @@
 #include "motor_params.h"
 #include "ident.h"
 #include "params_cmd.h"
+#include "inertia.h"
 
 /* Demo profile: electrical Hz (0 = stopped) and duration in 0.2 s ticks. */
 static const struct { int16_t hz; uint16_t ticks; } demo[] = {
@@ -50,6 +55,14 @@ static foc_gains_t gains;
 static ident_t ident;
 static volatile uint16_t ident_req;
 static volatile int16_t ident_done;         /* 1 measured, -1 unusable, -2 fault */
+
+/* Speed step test and inertia estimate (commands w, j). */
+static spdtest_t spd;
+static volatile uint16_t spd_on, spd_done;
+/* Live inertia estimate (always running; with adapt, the speed gains
+ * follow it). */
+static jlive_t jl;
+static uint16_t adapt = 1;
 
 /* ---- Limits ---- */
 #define I_TRIP_A        4.0             /* phase current trip (software) */
@@ -433,6 +446,11 @@ __attribute__((interrupt)) void __vec_30(void)
         foc.speed_req_hz = speed_req_hz;
         foc.udc = udc;
         foc_update(&foc);
+        jl_push(&jl, &foc, (uint16_t)isr_count);
+        if (spd_on && spdtest_tick(&spd, &foc, &speed_req_hz)) {
+            spd_on = 0;
+            spd_done = 1;
+        }
         if (state == ST_ALIGN && ++timer >= FOC_ALIGN_TICKS)
             state = ST_RUN;
         t_speed = foc.speed_hz;
@@ -534,6 +552,7 @@ int main(void)
     printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status, i identify, p params\n");
     motor = MOTOR_LINIX_45ZWN24_40;
     tuning = TUNING_DEFAULT;
+    jl_init(&jl);
     const char *e = foc_gains_compute(&gains, &motor, &tuning);
     if (e) {
         printf("default gains out of range: %s; stopped\n", e);
@@ -564,7 +583,7 @@ int main(void)
         if (sw_prev && !sw)
             ch = state == ST_STOP ? 'r' : 's';
         sw_prev = sw;
-        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == 'm' || ch == 'i')) {
+        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == 'm' || ch == 'i' || ch == 'w')) {
             demo_on = 0;                                /* manual control */
             printf("demo off\n");
         }
@@ -645,8 +664,29 @@ int main(void)
                 printf("ident: stop first and clear faults (s, c)\n");
             }
             break;
+        case 'a':
+            adapt = !adapt;
+            if (!adapt) {
+                foc.g.kp_speed = gains.kp_speed;    /* back to the default gains */
+                foc.g.ki_speed = gains.ki_speed;
+            }
+            params_print_jlive(&jl, &motor, adapt);
+            break;
+        case 'w':
+            if (state == ST_RUN && mode == MODE_FOC_SENSORLESS && foc.blend >= 2048 && !spd_on &&
+                speed_req_hz >= 40 && speed_req_hz <= 80) {
+                printf("speed step test: %d -> %d -> %d Hz el, 1.5 s\n", speed_req_hz,
+                       speed_req_hz + 40, speed_req_hz);
+                spdtest_start(&spd, speed_req_hz, (int16_t)(speed_req_hz + 40));
+                spd_on = 1;
+            } else {
+                printf("speed step test: run sensorless at a steady 40-80 Hz el first\n");
+            }
+            break;
         case 'p':
             params_print(&motor, &gains);
+            params_print_jlive(&jl, &motor, adapt);
+            printf("speed PI in use: kp %ld ki %ld\n", (long)foc.g.kp_speed, (long)foc.g.ki_speed);
             /* Ke from the observer while it runs (diagnostic only). */
             if (state == ST_RUN && mode == MODE_FOC_SENSORLESS && (t_obs > gains.merge_hz || t_obs < -gains.merge_hz))
                 params_print_ke(t_ed, t_obs);
@@ -681,6 +721,10 @@ int main(void)
         }
         if (ch > 0 && ch != '?' && ch != 'p')
             status();
+        if (spd_done) {
+            spd_done = 0;
+            params_spd_report(&spd, &motor);
+        }
         if (ident_done) {
             int16_t d = ident_done;
             ident_done = 0;
@@ -701,8 +745,18 @@ int main(void)
             printf("\nBENCH END\n");
             demo_left = 10;                         /* demo resumes after 2 s */
         }
+        jl_process(&jl);
         if ((int32_t)(cycles() - next) >= 0) {
             next += CORE_HZ / 5;
+            /* The speed PI from the live inertia estimate: written while
+             * running (the integral is kept in A, so the gains can change
+             * without a jump in iq; both values stay below 2^15, so the
+             * fast loop can't see half an update). */
+            int32_t kp, ki;
+            if (jl_gains(&jl, tuning.f_speed_hz, &kp, &ki) && adapt && state == ST_RUN) {
+                foc.g.kp_speed = kp;
+                foc.g.ki_speed = ki;
+            }
             if (demo_on) {
                 if (state == ST_FAULT) {
                     if (++fault_wait >= 15) {           /* 3 s, then restart */

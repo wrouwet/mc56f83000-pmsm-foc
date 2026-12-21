@@ -21,6 +21,7 @@ const tuning_t TUNING_DEFAULT = {
      * demo step). Decelerations are left mostly to friction and the load. */
     .iq_regen = 0.3f,
     .kp_speed = 0.01f, .ki_speed = 0.0005f,
+    .f_speed_hz = 10,
 };
 
 static const char *err;

@@ -64,6 +64,8 @@ The console prints a status line five times a second while the motor runs:
 | `t` | inverter leg test (stopped) |
 | `i` | identify Rs and Ld at standstill (stops the motor first): rotor aligned on the d axis, Rs from two d currents (0.5 and 1.0 A), Ld from a voltage step; about 1.2 s. Values within half to twice the defaults are used (Lq scaled by the default Lq/Ld) until the next reset |
 | `p` | motor data and gains; while running sensorless above 40 Hz, also Ke from the observer's back-EMF |
+| `w` | speed step test (running sensorless at a steady 40-80 Hz): +40 Hz and back without the reference ramp, logged at 1 kHz, with an inertia estimate from the steps; `tools/speed_report.py uart.log` gives overshoot, settling time and IAE |
+| `a` | live inertia adaptation of the speed loop on (default) / off |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
 
 SW2 on the EVK starts and stops the motor.
@@ -141,6 +143,35 @@ the demo profile runs on them without faults. Rs may still read high: at
 0.5-1 A the current ripple can cross zero within a PWM period, where the
 dead-time voltage still depends on the current.
 
+**Live inertia estimate** (`src/inertia.c`). While the motor runs on the
+observer, the fast loop queues the speed estimate and the q current
+reference once per millisecond; the main loop, in the spare CPU time, fits
+iq = a df/dt + c sgn(f) + b f by recursive least squares (a = 2 pi J /
+(pp Kt), plus Coulomb and viscous friction). All signals go through the
+same second-order low-pass (2 x 9 ms) and df/dt is taken from the filter:
+the speed estimate carries ripple at 3 and 6 times the electrical
+frequency (about 2.8 Hz p-p at 60 Hz el), which a first-order derivative
+let through and which biased J low by half. The covariance is forgotten
+(0.5 s) only while the acceleration is above 50 Hz/s, so it doesn't grow at
+constant speed. Every 200 ms the speed PI is set from a for a 10 Hz
+bandwidth at zeta = 1 (kp = 2 ws a, ki = ws^2 a; Ke isn't needed). The
+speed PI also stopped integrating into its limits (conditional
+integration; the braking limit is only 0.3 A).
+
+| Speed step 60 -> 100 -> 60 Hz el, settling to +-2 Hz | default gains | live inertia |
+|---|---|---|
+| J | - | 2.3-2.9 x 10^-6 kg m^2 from the demo alone; 2.93 after a step test (step method: 2.92-2.96) |
+| speed PI kp / ki (firmware units) | 39 / 508 | 78-99 / 629-800 |
+| step up: overshoot, settling, IAE | 40 %, 123 ms, 1.58 Hz s | 27 %, 74 ms, 1.07 Hz s |
+| step down: overshoot, settling, IAE | 44 %, 139 ms, 1.73 Hz s | 9 %, 41 ms, 1.11 Hz s |
+| peak iq on the step up | 0.59 A | 1.07 A |
+| iq noise at a steady 60 Hz el (rms) | 8 mA | 20 mA |
+
+The default gains work out to zeta of about 0.5 for this rotor. The live
+estimate drifts 3-22 % low between demo cycles (the demo's speed ramps are
+gentle, 80 Hz/s, so the acceleration current is small against the
+noise); the gains follow it within that range.
+
 ## Measured (Linix 45ZWN24-40, no load, 24.6 V)
 
 | | |
@@ -149,7 +180,7 @@ dead-time voltage still depends on the current.
 | Phase current at constant speed | 0.2 A (40 Hz el) to 0.4 A (120 Hz el) peak |
 | Back-EMF seen by the observer | 4.7 V at 50 Hz el, 7.5 V at 80 Hz el |
 | Fast loop | 3070-3260 of the 10 000 cycles per PWM period (31-33 % CPU at 100 MHz) |
-| Code size | about 20.8 K words, 9.0 K of them run from program RAM |
+| Code size | about 23.1 K words, 9.3 K of them run from program RAM |
 
 ## Current-loop benchmark (the metrics of TI's SPRACL1B)
 

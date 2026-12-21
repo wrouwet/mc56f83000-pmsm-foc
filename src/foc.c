@@ -363,12 +363,18 @@ void foc_update(foc_t *f)
                 /* Motoring up to iq_max, braking up to iq_regen. */
                 int32_t hi = f->speed_hz >= 0 ? f->g.iq_max : f->g.iq_regen;
                 int32_t lo = f->speed_hz >= 0 ? -f->g.iq_regen : -f->g.iq_max;
-                f->pis.integ += f->g.ki_speed * e;
-                if (f->pis.integ > (hi << 8))
-                    f->pis.integ = hi << 8;
-                if (f->pis.integ < (lo << 8))
-                    f->pis.integ = lo << 8;
+                /* Conditional integration: no integrating further into a
+                 * limit (the braking limit is low), so the integral
+                 * doesn't wind up and overshoot afterwards. */
                 int32_t iq = f->g.kp_speed * e + (f->pis.integ >> 8);
+                if (!((iq >= hi && e > 0) || (iq <= lo && e < 0))) {
+                    f->pis.integ += f->g.ki_speed * e;
+                    if (f->pis.integ > (hi << 8))
+                        f->pis.integ = hi << 8;
+                    if (f->pis.integ < (lo << 8))
+                        f->pis.integ = lo << 8;
+                    iq = f->g.kp_speed * e + (f->pis.integ >> 8);
+                }
                 f->iq_ref = (int16_t)(iq > hi ? hi : iq < lo ? lo : iq);
             }
         }

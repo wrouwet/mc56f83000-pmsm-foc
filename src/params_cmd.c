@@ -98,3 +98,43 @@ void params_ident_report(const ident_t *s, int16_t done, motor_t *m, const tunin
     printf("ident: applied (until reset)\n");
     params_print(m, g);
 }
+
+void params_print_jlive(const jlive_t *j, const motor_t *m, int adapt)
+{
+    /* theta[0] in A per kHz/s = mA per Hz/s */
+    printf("live inertia: a ");
+    print_f(j->theta[0], 4);
+    printf(" mA per Hz/s, friction ");
+    print_f(j->theta[1] * 1000, 1);
+    printf(" mA + ");
+    print_f(j->theta[2] * 1000, 1);
+    printf(" mA per 100 Hz | %lu updates, %lu excited, %u lost | J ", (unsigned long)j->updates,
+           (unsigned long)j->excited, j->overflows);
+    print_f(jl_inertia(j, m) * 1e6f, 3);
+    printf(" x 10^-6 kg m^2 (%s)\n", !adapt ? "adaptation off" : j->a_used ? "speed gains from it" : "not valid yet");
+}
+
+void params_spd_report(const spdtest_t *s, const motor_t *m)
+{
+    inertia_result_t r;
+    printf("SPD %d %d %d %d %d\n", s->s0, s->s1, SPD_PRE, SPD_HOLD, SPD_N);
+    printf("SPDW");
+    for (uint16_t k = 0; k < SPD_N; k++)
+        printf(" %d", s->w[k]);
+    printf("\nSPDIQ");
+    for (uint16_t k = 0; k < SPD_N; k++)
+        printf(" %d", s->iq[k]);
+    printf("\nSPD END\n");
+    const char *e = inertia_estimate(s, m, &r);
+    if (e) {
+        printf("step test inertia: %s\n", e);
+        return;
+    }
+    printf("step test inertia: J up ");
+    print_f(r.j_up * 1e6f, 3);
+    printf(", down ");
+    print_f(r.j_down * 1e6f, 3);
+    printf(", J ");
+    print_f(r.j * 1e6f, 3);
+    printf(" x 10^-6 kg m^2\n");
+}
