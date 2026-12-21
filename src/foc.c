@@ -102,7 +102,8 @@ void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
     f->g = *g;
     f->th_ol = 0;
     f->f_ol = 0;
-    f->spd_ref = 0;
+    f->spd_ref = f->spd_flt = 0;
+    f->iq_dist = 0;
     pi_init(&f->pid, g->kp_d, g->ki_d);
     f->cpd = (dsp_pi_t){g->kp_d, g->ki_d, 0, 0, 0, 0, 0};
     f->cpq = (dsp_pi_t){g->kp_q, g->ki_q, 0, 0, 0, 0, 0};
@@ -318,8 +319,8 @@ void foc_update(foc_t *f)
                     f->sensorless = 1;
                     f->blend = 0;
                     f->th_off = (int16_t)((uint16_t)(f->th_ol >> 16) - (uint16_t)(f->th_est >> 16));
-                    f->pis.integ = (int32_t)f->iq_ref << 8;
-                    f->spd_ref = f->f_ol;           /* the speed loop starts from here */
+                    f->pis.integ = (int32_t)f->iq_ref << 12;
+                    f->spd_ref = f->spd_flt = f->f_ol;  /* the speed loop starts from here */
                 }
             }
             f->speed_hz = (int16_t)(f->f_ol >> 16);
@@ -355,26 +356,48 @@ void foc_update(foc_t *f)
                     f->spd_ref -= rs;
                 else
                     f->spd_ref = want;
-                int32_t e = (f->spd_ref >> 16) - f->speed_hz;
-                if (e > 200)
-                    e = 200;
-                if (e < -200)
-                    e = -200;
+                /* Set-point weighting (2-DOF PI): the proportional term
+                 * sees r_p = rf + b (r - rf), rf the reference through a
+                 * low-pass at the PI's zero (spd_zf), so a reference step
+                 * excites the zero only by b. The error is the same at
+                 * steady state, and a gain change makes no jump in iq. */
+                int32_t d = f->spd_ref - f->spd_flt, st = ((d >> 9) * f->g.spd_zf) >> 6;
+                if (st == 0)
+                    f->spd_flt = f->spd_ref;
+                else
+                    f->spd_flt += st;
+                d = f->spd_ref - f->spd_flt;
+                int32_t r_p = f->spd_flt + (((d >> 1) * f->g.spd_b) >> 7);
+                /* Errors in 1/16 Hz from the filtered estimate: speed_hz,
+                 * truncated to whole Hz, made the speed sit 0.5 Hz high
+                 * on average and iq step by kp per Hz. */
+                int32_t w16 = ((int32_t)f->w_filt * 25) >> 7;     /* 400 * 16 / 32768 */
+                int32_t ei = (f->spd_ref >> 12) - w16;
+                int32_t e = (r_p >> 12) - w16;
+                if (ei > 3200)
+                    ei = 3200;
+                if (ei < -3200)
+                    ei = -3200;
+                if (e > 3200)
+                    e = 3200;
+                if (e < -3200)
+                    e = -3200;
                 /* Motoring up to iq_max, braking up to iq_regen. */
                 int32_t hi = f->speed_hz >= 0 ? f->g.iq_max : f->g.iq_regen;
                 int32_t lo = f->speed_hz >= 0 ? -f->g.iq_regen : -f->g.iq_max;
                 /* Conditional integration: no integrating further into a
                  * limit (the braking limit is low), so the integral
                  * doesn't wind up and overshoot afterwards. */
-                int32_t iq = f->g.kp_speed * e + (f->pis.integ >> 8);
-                if (!((iq >= hi && e > 0) || (iq <= lo && e < 0))) {
-                    f->pis.integ += f->g.ki_speed * e;
-                    if (f->pis.integ > (hi << 8))
-                        f->pis.integ = hi << 8;
-                    if (f->pis.integ < (lo << 8))
-                        f->pis.integ = lo << 8;
-                    iq = f->g.kp_speed * e + (f->pis.integ >> 8);
+                int32_t iq = ((f->g.kp_speed * e) >> 4) + (f->pis.integ >> 12);
+                if (!((iq >= hi && ei > 0) || (iq <= lo && ei < 0))) {
+                    f->pis.integ += f->g.ki_speed * ei;
+                    if (f->pis.integ > (hi << 12))
+                        f->pis.integ = hi << 12;
+                    if (f->pis.integ < (lo << 12))
+                        f->pis.integ = lo << 12;
+                    iq = ((f->g.kp_speed * e) >> 4) + (f->pis.integ >> 12);
                 }
+                iq += f->iq_dist;
                 f->iq_ref = (int16_t)(iq > hi ? hi : iq < lo ? lo : iq);
             }
         }

@@ -59,6 +59,9 @@ typedef struct {
     pi_t pis;
     uint16_t tick, phase_ticks;
     int32_t spd_ref;                    /* speed loop reference, Hz << 16, ramped to the request */
+    int32_t spd_flt;                    /* spd_ref through the prefilter, Hz << 16 */
+    int16_t iq_dist;                    /* added to the speed loop's output, unseen by
+                                         * it: a load step for the autotuner */
     int16_t speed_hz;                   /* output: estimated / ramp speed */
     int16_t ualpha, ubeta;
     /* set by foc_update for the next foc_current */

@@ -21,8 +21,20 @@ const tuning_t TUNING_DEFAULT = {
      * demo step). Decelerations are left mostly to friction and the load. */
     .iq_regen = 0.3f,
     .kp_speed = 0.01f, .ki_speed = 0.0005f,
-    .f_speed_hz = 10,
+    /* zeta = 1 and a plain PI to start from: with the speed estimate's lag
+     * that overshoots about 27 %; the autotuner finds ki_ratio and
+     * sp_weight for os_max. */
+    .f_speed_hz = 10, .ki_ratio = 1, .sp_weight = 1, .os_max = 10,
 };
+
+int16_t speed_zf(int32_t kp, int32_t ki)
+{
+    /* ki is per ms in 1/256: the zero is at ki / (256 kp) rad per ms. */
+    if (kp <= 0)
+        return 0;
+    int32_t zf = ki * 128 / kp;
+    return (int16_t)(zf > 16384 ? 16384 : zf);
+}
 
 static const char *err;
 
@@ -80,6 +92,10 @@ const char *foc_gains_compute(foc_gains_t *g, const motor_t *m, const tuning_t *
     g->iq_regen = q(t->iq_regen * i_q15, "iq_regen");
     g->kp_speed = (int32_t)(t->kp_speed * i_q15);
     g->ki_speed = (int32_t)(t->ki_speed * i_q15 * 256);
+    g->spd_zf = speed_zf(g->kp_speed, g->ki_speed);
+    if (!(t->sp_weight >= 0) || !(t->sp_weight <= 1))
+        return "sp_weight";
+    g->spd_b = (int16_t)(t->sp_weight * 256 + 0.5f);
     g->merge_hz = q(t->merge_hz, "merge_hz");
     return err;
 }

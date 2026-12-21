@@ -31,6 +31,7 @@
 #include "ident.h"
 #include "params_cmd.h"
 #include "inertia.h"
+#include "autotune.h"
 
 /* Demo profile: electrical Hz (0 = stopped) and duration in 0.2 s ticks. */
 static const struct { int16_t hz; uint16_t ticks; } demo[] = {
@@ -55,13 +56,19 @@ static foc_gains_t gains;
 static ident_t ident;
 static volatile uint16_t ident_req;
 static volatile int16_t ident_done;         /* 1 measured, -1 unusable, -2 fault */
+/* Commissioning: the first start after reset identifies Rs and Ld first
+ * (ident_auto: then starts as asked); Ke follows from the observer while
+ * running. The defaults only have to be close enough to start. */
+static uint16_t commissioned, ident_auto, ident_tries;
 
-/* Speed step test and inertia estimate (commands w, j). */
+/* Speed step test and inertia estimate (command w; spd_auto: a probe of
+ * the autotuner). */
 static spdtest_t spd;
-static volatile uint16_t spd_on, spd_done;
-/* Live inertia estimate (always running; with adapt, the speed gains
- * follow it). */
+static volatile uint16_t spd_on, spd_done, spd_auto;
+/* Live inertia estimate and the speed loop autotuner (always running;
+ * with adapt, the speed gains follow them). */
 static jlive_t jl;
+static autotune_t at;
 static uint16_t adapt = 1;
 
 /* ---- Limits ---- */
@@ -498,11 +505,34 @@ static int uart_getc(void)
     return -1;
 }
 
+/* Steady and well above the switch-over speed (Ke estimate). */
+static int steady_ke(const foc_t *f, int16_t merge_hz)
+{
+    int16_t hz = f->speed_hz < 0 ? (int16_t)-f->speed_hz : f->speed_hz;
+    return hz >= merge_hz + 10 && f->spd_ref == (int32_t)f->speed_req_hz << 16 && !spd_on;
+}
+
+/* A motor start (r, the demo): on the first one, identification first. */
+static void request_run(void)
+{
+    if (!commissioned && !ident_req && ident_tries < 3) {
+        ident_tries++;
+        ident_auto = 1;
+        ident_req = 1;
+    }
+    run_req = 1;
+}
+
 static void stop(void)
 {
     static const int16_t half[3] = {16384, 16384, 16384};
     pwm_outputs(0);
     pwm_duty(half);
+    if (spd_on) {
+        spd_on = 0;                                 /* a step test can't finish */
+        speed_req_hz = spd.s0;
+        foc.iq_dist = 0;
+    }
     if (state != ST_FAULT)
         state = ST_STOP;
 }
@@ -549,10 +579,13 @@ int main(void)
     board_init();
     DSC_REG16(SIM_PCE0) |= PCE0_GPIOF_BIT;
     printf("\npmsm-foc: Linix 45ZWN24-40 on FRDM-MC-LVPMSM, 10 kHz PWM\n");
-    printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status, i identify, p params\n");
+    printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status, i identify, p params,\n"
+           "          w speed step test, a adaptation on/off, u autotune again\n");
     motor = MOTOR_LINIX_45ZWN24_40;
     tuning = TUNING_DEFAULT;
     jl_init(&jl);
+    tune_init(&at, tuning.ki_ratio, tuning.sp_weight);
+    tune_start(&at);
     const char *e = foc_gains_compute(&gains, &motor, &tuning);
     if (e) {
         printf("default gains out of range: %s; stopped\n", e);
@@ -650,7 +683,7 @@ int main(void)
             break;
         case 'r':
             if (state == ST_STOP)
-                run_req = 1;
+                request_run();
             break;
         case 'i':
             if (state == ST_RUN || state == ST_ALIGN)
@@ -669,15 +702,22 @@ int main(void)
             if (!adapt) {
                 foc.g.kp_speed = gains.kp_speed;    /* back to the default gains */
                 foc.g.ki_speed = gains.ki_speed;
+                foc.g.spd_zf = gains.spd_zf;
+                foc.g.spd_b = gains.spd_b;
             }
             params_print_jlive(&jl, &motor, adapt);
             break;
+        case 'u':
+            tune_start(&at);                          /* tune again from the values in use */
+            params_print_autotune(&at, tuning.os_max);
+            break;
         case 'w':
             if (state == ST_RUN && mode == MODE_FOC_SENSORLESS && foc.blend >= 2048 && !spd_on &&
-                speed_req_hz >= 40 && speed_req_hz <= 80) {
+                !spd_done && speed_req_hz >= 40 && speed_req_hz <= 80) {
                 printf("speed step test: %d -> %d -> %d Hz el, 1.5 s\n", speed_req_hz,
                        speed_req_hz + 40, speed_req_hz);
                 spdtest_start(&spd, speed_req_hz, (int16_t)(speed_req_hz + 40));
+                spd_auto = 0;
                 spd_on = 1;
             } else {
                 printf("speed step test: run sensorless at a steady 40-80 Hz el first\n");
@@ -686,7 +726,9 @@ int main(void)
         case 'p':
             params_print(&motor, &gains);
             params_print_jlive(&jl, &motor, adapt);
-            printf("speed PI in use: kp %ld ki %ld\n", (long)foc.g.kp_speed, (long)foc.g.ki_speed);
+            params_print_autotune(&at, tuning.os_max);
+            printf("speed PI in use: kp %ld ki %ld zf %d b %d\n", (long)foc.g.kp_speed,
+                   (long)foc.g.ki_speed, foc.g.spd_zf, foc.g.spd_b);
             /* Ke from the observer while it runs (diagnostic only). */
             if (state == ST_RUN && mode == MODE_FOC_SENSORLESS && (t_obs > gains.merge_hz || t_obs < -gains.merge_hz))
                 params_print_ke(t_ed, t_obs);
@@ -722,13 +764,26 @@ int main(void)
         if (ch > 0 && ch != '?' && ch != 'p')
             status();
         if (spd_done) {
+            if (!spd_auto) {
+                params_spd_report(&spd, &motor);
+            } else if (!jl.a_used) {
+                /* no inertia yet: the probe only excited the estimate */
+            } else if (tune_result(&at, &spd, tuning.os_max) || at.state != AT_RUN) {
+                params_print_autotune(&at, tuning.os_max);
+            }
             spd_done = 0;
-            params_spd_report(&spd, &motor);
         }
         if (ident_done) {
             int16_t d = ident_done;
             ident_done = 0;
             params_ident_report(&ident, d, &motor, &tuning, &gains);
+            if (d != -2)
+                commissioned = 1;                   /* unusable: stays on the defaults */
+            if (ident_auto) {
+                ident_auto = 0;
+                if (d != -2 && !faults && state == ST_STOP)
+                    run_req = 1;                    /* the start it came before */
+            }
         }
         if (bench_done) {
             bench_done = 0;
@@ -753,9 +808,43 @@ int main(void)
              * without a jump in iq; both values stay below 2^15, so the
              * fast loop can't see half an update). */
             int32_t kp, ki;
-            if (jl_gains(&jl, tuning.f_speed_hz, &kp, &ki) && adapt && state == ST_RUN) {
+            int valid = jl_gains(&jl, tuning.f_speed_hz, at.r, &kp, &ki);
+            if (valid && adapt && state == ST_RUN) {
                 foc.g.kp_speed = kp;
                 foc.g.ki_speed = ki;
+                foc.g.spd_zf = speed_zf(kp, ki);
+                foc.g.spd_b = (int16_t)(at.b * 256 + 0.5f);
+            }
+            /* Ke from the observer's back-EMF at a steady speed well above
+             * the switch-over (about 10 s average): only the inertia in
+             * kg m^2 uses it, the control doesn't. */
+            if (state == ST_RUN && mode == MODE_FOC_SENSORLESS && foc.blend >= 2048 && steady_ke(&foc, gains.merge_hz)) {
+                float ke = (float)foc.ed * (float)FOC_U_SCALE / 32768 /
+                           (2 * 3.14159265f * (float)foc.w_filt * (float)FOC_F_SCALE / 32768);
+                motor.ke += 0.02f * ((ke < 0 ? -ke : ke) - motor.ke);
+            }
+            /* Autotuner probes: at a steady reference (0.8 s, the gains in
+             * place), from 30 Hz (below, the observer has too little
+             * back-EMF) to the 120 Hz request limit (stepping down near the
+             * top, clear of the voltage limit), and in the demo with 2 s of
+             * the segment left for the 1.5 s test; before the inertia is
+             * known too (with the default gains), for the excitation the
+             * estimate needs. A load step at the end
+             * (tune_probe) scores the disturbance rejection, which the
+             * integral gain is for. */
+            static uint16_t steady;
+            if (state == ST_RUN && mode == MODE_FOC_SENSORLESS && foc.blend >= 2048 && !spd_on &&
+                !spd_done && foc.spd_ref == (int32_t)speed_req_hz << 16)
+                steady++;
+            else
+                steady = 0;
+            int16_t base = speed_req_hz, mag = base < 0 ? (int16_t)-base : base;
+            if (adapt && at.state == AT_RUN && steady >= 4 && mag >= 30 && mag <= 120 &&
+                (!demo_on || demo_left >= 10)) {
+                tune_probe(&spd, base, 120);
+                spd_auto = 1;
+                spd_on = 1;
+                steady = 0;
             }
             if (demo_on) {
                 if (state == ST_FAULT) {
@@ -781,7 +870,7 @@ int main(void)
                         speed_req_hz = hz;
                         if (state == ST_STOP) {
                             mode = MODE_FOC_SENSORLESS;
-                            run_req = 1;
+                            request_run();
                         }
                     }
                 }

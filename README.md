@@ -62,10 +62,11 @@ The console prints a status line five times a second while the motor runs:
 | `c` | clear faults |
 | `?` | status |
 | `t` | inverter leg test (stopped) |
-| `i` | identify Rs and Ld at standstill (stops the motor first): rotor aligned on the d axis, Rs from two d currents (0.5 and 1.0 A), Ld from a voltage step; about 1.2 s. Values within half to twice the defaults are used (Lq scaled by the default Lq/Ld) until the next reset |
+| `i` | identify Rs and Ld again at standstill (stops the motor first; the first start after reset does this by itself): rotor aligned on the d axis, Rs from two d currents (0.5 and 1.0 A), Ld from a voltage step; about 1.2 s. Values within a quarter to four times the defaults are used (Lq scaled by the default Lq/Ld) until the next reset |
 | `p` | motor data and gains; while running sensorless above 40 Hz, also Ke from the observer's back-EMF |
 | `w` | speed step test (running sensorless at a steady 40-80 Hz): +40 Hz and back without the reference ramp, logged at 1 kHz, with an inertia estimate from the steps; `tools/speed_report.py uart.log` gives overshoot, settling time and IAE |
-| `a` | live inertia adaptation of the speed loop on (default) / off |
+| `a` | live inertia adaptation and autotuning of the speed loop on (default) / off |
+| `u` | autotune the speed loop again, from the values in use |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
 
 SW2 on the EVK starts and stops the motor.
@@ -143,34 +144,72 @@ the demo profile runs on them without faults. Rs may still read high: at
 0.5-1 A the current ripple can cross zero within a PWM period, where the
 dead-time voltage still depends on the current.
 
+**Self-commissioning.** The controller works from three structs: the motor
+data (`motor_t`), the design choices (`tuning_t`) and the fixed-point gains
+computed from them (`foc_gains_t`). The defaults only need to be close
+enough to start; the main loop measures and updates the rest in the CPU
+time the fast loop leaves over:
+
+1. On the first start after reset: Rs and Ld (identification above), then
+   the current-loop and observer gains from them, then the start.
+2. While running on the observer: Ke from the back-EMF estimate (a 10 s
+   average at a steady speed above the switch-over).
+3. The inertia, live, and the speed PI from it (below).
+4. The speed PI's shape, by the autotuner (below), over the whole speed
+   range the observer covers.
+
 **Live inertia estimate** (`src/inertia.c`). While the motor runs on the
 observer, the fast loop queues the speed estimate and the q current
-reference once per millisecond; the main loop, in the spare CPU time, fits
-iq = a df/dt + c sgn(f) + b f by recursive least squares (a = 2 pi J /
-(pp Kt), plus Coulomb and viscous friction). All signals go through the
-same second-order low-pass (2 x 9 ms) and df/dt is taken from the filter:
-the speed estimate carries ripple at 3 and 6 times the electrical
-frequency (about 2.8 Hz p-p at 60 Hz el), which a first-order derivative
-let through and which biased J low by half. The covariance is forgotten
-(0.5 s) only while the acceleration is above 50 Hz/s, so it doesn't grow at
-constant speed. Every 200 ms the speed PI is set from a for a 10 Hz
-bandwidth at zeta = 1 (kp = 2 ws a, ki = ws^2 a; Ke isn't needed). The
-speed PI also stopped integrating into its limits (conditional
-integration; the braking limit is only 0.3 A).
+reference once per millisecond; the main loop fits iq = a df/dt +
+c sgn(f) + b f by recursive least squares (a = 2 pi J / (pp Kt), plus
+Coulomb and viscous friction). All signals go through the same
+second-order low-pass (2 x 9 ms) and df/dt is taken from the filter: the
+speed estimate carries ripple at 3 and 6 times the electrical frequency
+(about 2.8 Hz p-p at 60 Hz el), which a first-order derivative let through.
+Only strong accelerations (above 250 Hz/s, the autotuner's probe steps)
+are fitted: on the 80 Hz/s ramps the acceleration current is the size of
+the friction model's error, and at steady speed the speed loop's answer to
+the ripple correlates iq with the noisy df; both pulled J 10-20 % low over
+minutes. In between, the estimate holds. Every 200 ms the speed PI is set
+from a: kp = 2 ws a (10 Hz), ki = ki_ratio ws^2 a, Ke not needed. The
+speed PI doesn't integrate into its limits (conditional integration; the
+braking limit is only 0.3 A), works on a 1/16 Hz speed error (whole Hz
+made the speed sit 0.5 Hz high and iq step by kp per Hz), and has
+set-point weighting b (2-DOF: the proportional path sees a reference
+low-passed at the PI zero, weighted by b).
 
-| Speed step 60 -> 100 -> 60 Hz el, settling to +-2 Hz | default gains | live inertia |
-|---|---|---|
-| J | - | 2.3-2.9 x 10^-6 kg m^2 from the demo alone; 2.93 after a step test (step method: 2.92-2.96) |
-| speed PI kp / ki (firmware units) | 39 / 508 | 78-99 / 629-800 |
-| step up: overshoot, settling, IAE | 40 %, 123 ms, 1.58 Hz s | 27 %, 74 ms, 1.07 Hz s |
-| step down: overshoot, settling, IAE | 44 %, 139 ms, 1.73 Hz s | 9 %, 41 ms, 1.11 Hz s |
-| peak iq on the step up | 0.59 A | 1.07 A |
-| iq noise at a steady 60 Hz el (rms) | 8 mA | 20 mA |
+**Speed loop autotuner** (`src/autotune.c`). At a steady speed request
+from 30 Hz el (below, the observer has too little back-EMF; the speed loop
+isn't closed there) up to the 120 Hz limit, the main loop now and then runs
+a 1.5 s probe: a 20 Hz step and back (stepping down near the top speed) and
+a 0.15 A load step, which the speed loop doesn't see, at the end. In the
+demo it waits for a segment with 2 s left. The score is the time-weighted
+absolute speed error (ITAE) of the three responses on the speed averaged
+over one electrical period (which cancels the ripple), times a penalty for
+overshoot above `os_max` (10 %); two probes per candidate. A compass search
+over ki_ratio and b halves its steps until they are small, then stops
+probing. The steps alone drove ki to its minimum (the integral only adds
+overshoot there); the load step makes it pay for slow disturbance
+rejection. kp stays at 2 ws a, so the iq noise doesn't change.
 
-The default gains work out to zeta of about 0.5 for this rotor. The live
-estimate drifts 3-22 % low between demo cycles (the demo's speed ramps are
-gentle, 80 Hz/s, so the acceleration current is small against the
-noise); the gains follow it within that range.
+From the start values (ki_ratio 1, b 1) it converges in about 6 minutes of
+the demo (44 probes spread over 30-60, 60-90 and 90-120 Hz) to ki_ratio
+0.85, b 0.85, the same on three runs.
+
+| Speed step 60 -> 100 -> 60 Hz el, settling to +-2 Hz | default gains | live inertia, plain PI | self-commissioned + autotuned |
+|---|---|---|---|
+| step up: overshoot, settling, IAE | 40 %, 123 ms, 1.58 Hz s | 27 %, 74 ms, 1.07 Hz s | 16 %, 90 ms, 0.86-0.92 Hz s |
+| step down: overshoot, settling, IAE | 44 %, 139 ms, 1.73 Hz s | 9 %, 41 ms, 1.11 Hz s | 7-8 %, 120-130 ms*, 1.05-1.19 Hz s |
+| peak iq on the step up | 0.59 A | 1.07 A | 0.94-1.04 A |
+| steady speed error | 0.5 Hz | 0.5 Hz | 0.02 Hz |
+
+\* settling against the raw estimate's ripple (2.7 Hz p-p) in a +-2 Hz band:
+a single late ripple peak can stretch it (690 ms in one run whose period
+average settled in 200 ms).
+
+The inertia from the step test's integral method and from the live
+estimate agree (2.48 and 2.49 x 10^-6 kg m^2 with the measured Ke of
+14.4 mV s/rad).
 
 ## Measured (Linix 45ZWN24-40, no load, 24.6 V)
 
@@ -180,7 +219,7 @@ noise); the gains follow it within that range.
 | Phase current at constant speed | 0.2 A (40 Hz el) to 0.4 A (120 Hz el) peak |
 | Back-EMF seen by the observer | 4.7 V at 50 Hz el, 7.5 V at 80 Hz el |
 | Fast loop | 3070-3260 of the 10 000 cycles per PWM period (31-33 % CPU at 100 MHz) |
-| Code size | about 23.1 K words, 9.3 K of them run from program RAM |
+| Code size | about 23.8 K words, 9.3 K of them run from program RAM |
 
 ## Current-loop benchmark (the metrics of TI's SPRACL1B)
 

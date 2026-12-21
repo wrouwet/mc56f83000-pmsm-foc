@@ -13,9 +13,9 @@
  * by recursive least squares on signals through the same second-order
  * low-pass L = 1 / (tau s + 1)^2; df/dt from the filter, s L f, not from
  * a difference of the speed, whose estimate carries ripple at 3 and 6
- * times the electrical frequency (s L keeps it small). a = 2 pi J / (pp Kt) the
- * current per acceleration. From a it sets the speed PI for the bandwidth
- * tuning_t.f_speed_hz (zeta = 1). */
+ * times the electrical frequency (s L keeps it small); strong
+ * accelerations only (jl_process). a = 2 pi J / (pp Kt) the
+ * current per acceleration. From a it sets the speed PI (jl_gains). */
 #define JL_RING         64          /* 64 ms: the main loop's longest print */
 
 typedef struct {
@@ -41,8 +41,9 @@ void jl_push(jlive_t *j, const foc_t *f, uint16_t stamp);
 /* Main loop: process the queued samples. */
 void jl_process(jlive_t *j);
 /* Main loop, every 200 ms: when the estimate is valid, the speed PI gains
- * from it (returns 1 and sets kp, ki in the foc_gains_t units). */
-int jl_gains(jlive_t *j, float f_speed_hz, int32_t *kp, int32_t *ki);
+ * from it, kp = 2 ws a, ki = ki_ratio ws^2 a for ws = 2 pi f_hz (returns 1
+ * and sets kp, ki in the foc_gains_t units). */
+int jl_gains(jlive_t *j, float f_hz, float ki_ratio, int32_t *kp, int32_t *ki);
 /* kg m^2 from a (0 if not valid yet). */
 float jl_inertia(const jlive_t *j, const motor_t *m);
 
@@ -53,10 +54,12 @@ float jl_inertia(const jlive_t *j, const motor_t *m);
 #define SPD_PRE         100         /* ms at s0 before the step up */
 #define SPD_HOLD        700         /* ms at s1 */
 #define SPD_N           1500        /* ms logged in all */
+#define SPD_DIST        1100        /* ms: the load step, if any, from here to the end */
 
 typedef struct {
     uint16_t idx;
     int16_t s0, s1;                 /* electrical Hz */
+    int16_t dist;                   /* load step (iq, Q15 of FOC_I_SCALE), 0: none */
     int16_t w[SPD_N];               /* speed estimate (Q15 of FOC_F_SCALE) */
     int16_t iq[SPD_N];              /* q current reference (Q15 of FOC_I_SCALE) */
 } spdtest_t;

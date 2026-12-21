@@ -16,9 +16,10 @@
 #define JL_TAU          (0.001f * (1 - JL_ALPHA) / JL_ALPHA)    /* its time constant, s */
 #define JL_DELAY        3           /* ms: iq delayed by the speed estimate's lag */
 #define JL_SETTLE       50          /* samples after a gap before fitting */
-#define JL_EXCITE       50.0f       /* Hz/s: acceleration that counts as excitation */
-#define JL_LAMBDA       0.998f      /* forgetting while excited (0.5 s memory) */
-#define JL_MIN_EXCITED  300         /* excited samples before the gains follow */
+#define JL_EXCITE       250.0f      /* Hz/s: above, excitation for the inertia */
+#define JL_LAMBDA       0.998f      /* forgetting at full excitation (0.5 s memory) */
+#define JL_DF_FULL      500.0f      /* Hz/s: full excitation; less forgets less */
+#define JL_MIN_EXCITED  200         /* excited samples before the gains follow */
 #define JL_A_MIN        0.02f       /* plausible a, A per kHz/s (J about 0.3 .. 30 */
 #define JL_A_MAX        2.0f        /* x 10^-6 kg m^2 for this motor's Kt) */
 
@@ -109,27 +110,37 @@ void jl_process(jlive_t *j)
         float df = (j->lp1[0] - j->lp2[0]) / JL_TAU;
         float phi[3] = {df * 0.001f, j->lp2[2], j->lp2[0] * 0.01f};
         int excited = df > JL_EXCITE || df < -JL_EXCITE;
-        /* Forget only while the acceleration term is excited, so the
-         * covariance doesn't grow at constant speed. */
-        rls(j, phi, j->lp2[1], excited ? JL_LAMBDA : 1.0f);
+        /* Only strong accelerations (steps: the autotuner's probes) are
+         * fitted. Gentle ramps (the demo's and the start's 80 Hz/s) need
+         * 16 mA of acceleration current, the size of the friction model's
+         * error; at steady speed the speed loop answers the estimate's
+         * ripple, which correlates iq with the noisy df (closed-loop
+         * bias). Both pulled the inertia 10-20 % low over minutes. In
+         * between, the estimate holds. */
+        if (!excited)
+            continue;
+        /* Forget in proportion to the excitation's information, (df /
+         * DF_FULL)^2. */
+        float x2 = df * df * (1.0f / (JL_DF_FULL * JL_DF_FULL));
+        rls(j, phi, j->lp2[1], 1.0f - (1.0f - JL_LAMBDA) * (x2 < 1.0f ? x2 : 1.0f));
         j->updates++;
         if (excited)
             j->excited++;
     }
 }
 
-int jl_gains(jlive_t *j, float f_speed_hz, int32_t *kp, int32_t *ki)
+int jl_gains(jlive_t *j, float f_hz, float ki_ratio, int32_t *kp, int32_t *ki)
 {
     float a = j->theta[0];
-    if (j->excited < JL_MIN_EXCITED || a < JL_A_MIN || a > JL_A_MAX || !(f_speed_hz > 0))
+    if (j->excited < JL_MIN_EXCITED || a < JL_A_MIN || a > JL_A_MAX || !(f_hz > 0))
         return 0;
     j->a_used = j->a_used ? j->a_used + 0.2f * (a - j->a_used) : a;
     /* Plant d f / dt = iq / a_A; PI iq = kp e + ki Int e, zeta = 1:
-     * kp = 2 ws a_A, ki = ws^2 a_A. */
-    float a_a = j->a_used * 0.001f, ws = 2 * PI_F * f_speed_hz;
+     * kp = 2 ws a_A, ki = ws^2 a_A (times ki_ratio). */
+    float a_a = j->a_used * 0.001f, ws = 2 * PI_F * f_hz;
     const float q = 32768.0f / (float)FOC_I_SCALE;
     *kp = (int32_t)(2 * ws * a_a * q + 0.5f);
-    *ki = (int32_t)(ws * ws * a_a * 0.001f * q * 256 + 0.5f);
+    *ki = (int32_t)(ki_ratio * ws * ws * a_a * 0.001f * q * 256 + 0.5f);
     return *kp >= 1 && *ki >= 1;
 }
 
@@ -148,6 +159,7 @@ void spdtest_start(spdtest_t *s, int16_t s0, int16_t s1)
     s->idx = 0;
     s->s0 = s0;
     s->s1 = s1;
+    s->dist = 0;
 }
 
 int spdtest_tick(spdtest_t *s, foc_t *f, volatile int16_t *speed_req)
@@ -160,9 +172,14 @@ int spdtest_tick(spdtest_t *s, foc_t *f, volatile int16_t *speed_req)
         f->speed_req_hz = hz;
         f->spd_ref = (int32_t)hz << 16;         /* a step: no reference ramp */
     }
+    if (s->idx == SPD_DIST)
+        f->iq_dist = s->dist;
     s->w[s->idx] = f->w_filt;
     s->iq[s->idx] = f->iq_ref;
-    return ++s->idx >= SPD_N;
+    if (++s->idx < SPD_N)
+        return 0;
+    f->iq_dist = 0;
+    return 1;
 }
 
 static float mean(const int16_t *v, uint16_t from, uint16_t n)

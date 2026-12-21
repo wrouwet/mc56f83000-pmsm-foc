@@ -79,8 +79,8 @@ void params_ident_report(const ident_t *s, int16_t done, motor_t *m, const tunin
     printf(" mH, Lq assumed ");
     print_f(lq * 1000, 3);
     printf(" mH\n");
-    if (!(r.rs > 0.5f * d->rs && r.rs < 2 * d->rs && r.ld > 0.5f * d->ld && r.ld < 2 * d->ld)) {
-        printf("ident: outside half to twice the defaults; motor data unchanged\n");
+    if (!(r.rs > 0.25f * d->rs && r.rs < 4 * d->rs && r.ld > 0.25f * d->ld && r.ld < 4 * d->ld)) {
+        printf("ident: outside a quarter to four times the defaults; motor data unchanged\n");
         return;
     }
     motor_t mn = *m;
@@ -112,6 +112,29 @@ void params_print_jlive(const jlive_t *j, const motor_t *m, int adapt)
            (unsigned long)j->excited, j->overflows);
     print_f(jl_inertia(j, m) * 1e6f, 3);
     printf(" x 10^-6 kg m^2 (%s)\n", !adapt ? "adaptation off" : j->a_used ? "speed gains from it" : "not valid yet");
+}
+
+void params_print_autotune(const autotune_t *a, float os_max)
+{
+    static const char *const st[] = {"off", "searching", "done"};
+    printf("autotune %s: ki_ratio ", st[a->state]);
+    print_f(a->r, 2);
+    printf(" b ");
+    print_f(a->b, 2);
+    printf(" | best ");
+    print_f(a->cr, 2);
+    printf(" ");
+    print_f(a->cb, 2);
+    printf(" score ");
+    print_f(a->cc * 1000, 2);
+    printf(" | last probe ");
+    print_f(a->last * 1000, 2);
+    printf(" overshoot ");
+    print_f(a->last_os, 1);
+    printf(" %% (limit ");
+    print_f(os_max, 0);
+    printf(" %%) | %u probes (30-60 / 60-90 / 90-120 Hz: %u %u %u), %u rejected\n", a->probes,
+           a->band[0], a->band[1], a->band[2], a->rejected);
 }
 
 void params_spd_report(const spdtest_t *s, const motor_t *m)

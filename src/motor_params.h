@@ -22,9 +22,14 @@ typedef struct {
     float iq_max, iq_regen;     /* A, motoring / braking limits */
     float kp_speed;             /* A per electrical Hz */
     float ki_speed;             /* A per electrical Hz per ms */
-    float f_speed_hz;           /* speed loop bandwidth (zeta = 1) once the
-                                 * live inertia estimate replaces kp_speed,
-                                 * ki_speed (inertia.c) */
+    float f_speed_hz;           /* speed loop bandwidth once the live inertia
+                                 * estimate replaces kp_speed, ki_speed
+                                 * (inertia.c): kp = 2 ws a */
+    float ki_ratio;             /* ki relative to zeta = 1 (ws^2 a); the
+                                 * autotuner's start (autotune.h) */
+    float sp_weight;            /* speed reference weight on the proportional
+                                 * term, 0..1 (1: plain PI); also tuned */
+    float os_max;               /* %, the autotuner's overshoot limit */
 } tuning_t;
 
 /* The fixed-point values the fast loop and the observer use (Q15 of the
@@ -37,12 +42,18 @@ typedef struct {
     int16_t kp_t, ki_t;                     /* tracking observer */
     int16_t i_align, i_start, iq_max, iq_regen;
     int32_t kp_speed, ki_speed;             /* iq per Hz; per Hz per ms in 1/256 */
+    int16_t spd_zf;                         /* reference prefilter per ms (speed_zf) */
+    int16_t spd_b;                          /* sp_weight, Q8 */
     int16_t merge_hz;
 } foc_gains_t;
 
 /* Fills g from m and t. Returns 0, or a message naming the first value
  * that is out of range (g is then not to be used). */
 const char *foc_gains_compute(foc_gains_t *g, const motor_t *m, const tuning_t *t);
+
+/* The speed reference prefilter coefficient (Q15, per 1 ms tick) for the
+ * speed PI kp, ki: a low-pass at the PI's zero, ki / kp. */
+int16_t speed_zf(int32_t kp, int32_t ki);
 
 extern const motor_t MOTOR_LINIX_45ZWN24_40;
 extern const tuning_t TUNING_DEFAULT;
