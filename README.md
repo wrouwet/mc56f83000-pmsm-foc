@@ -69,7 +69,8 @@ The console prints a status line five times a second while the motor runs:
 | `a` | live inertia adaptation and autotuning of the speed loop on (default) / off |
 | `u` | autotune the speed loop again, from the values in use |
 | `h` | saliency test (stops the motor first): rotor aligned (90 degrees further each run), then +-2 V at 5 kHz along 36 angles; L(theta), Ld, Lq and the rotor's d axis; about 1 s |
-| `l` | log the next start (stopped; then `r`): speed estimate and iq reference at 1 kHz for 1.5 s from the end of the alignment |
+| `j` | HFI test (stopped): rotor aligned at 90 degrees, the HFI estimate started 60/-60/30/-30/85 degrees off (0.3 s each), then the polarity test from 0 and from 180 degrees |
+| `l` | log 1.5 s while running, or the next start (stopped; then `r`): speed estimate and iq reference at 1 kHz for 1.5 s from the end of the alignment |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
 
 SW2 on the EVK starts and stops the motor.
@@ -165,7 +166,10 @@ time the fast loop leaves over:
 3. The inertia, live, and the speed PI from it (below).
 4. The speed PI's shape, by the autotuner (below), over the whole speed
    range the observer covers.
-5. The start current (`src/startup.c`): 3 times the load current the live
+5. The saliency (command `h`, below), right after Rs and Ld: Lq from the
+   measured Lq / Ld, and the start: high-frequency injection (HFI) above
+   1.1, the open-loop ramp below.
+6. The start current for the open-loop ramp (`src/startup.c`): 3 times the load current the live
    model expects at the switch-over speed (friction and the ramp's
    acceleration), at least 15 % of iq_max; a failed start raises a floor
    under it by 1.5 times. Here 0.38 A instead of the default 1.2 A.
@@ -256,6 +260,31 @@ Aligned at 90 and 270 degrees the rotor stays and the test finds it within
 once the current is off, and the test sees that. The saliency, 1.19-1.29
 depending on the position (the datasheet's 1.27), is enough for
 high-frequency injection at standstill.
+
+**High-frequency injection** (`src/foc.c`, tuning `u_hfi`, `hfi_hz`).
+Below 15 Hz el (by the ramped speed reference) a +-2 V square wave at
+half the PWM rate (5 kHz) goes on the estimated d axis. The current loops
+see the mean of two samples (the injection's ripple cancels); the change
+between them is the response: across the estimate, signed by the change
+along it and over its size, it is (Lq - Ld) / (Lq + Ld) sin 2 dtheta,
+the angle error, which drives the same tracking observer as the back-EMF
+(so the handovers at 15 and 25 Hz carry the angle and speed over). The
+rotor's d and -d axes both attract it: at the start, after 0.2 s of
+tracking, 8 alternating d current pulses of 1 A, 5 ms each, tell them
+apart (the current that adds to the magnet's flux saturates the iron, the
+ripple grows by 19 %; longer pulses turned the rotor over, -d being an
+unstable position), and the estimate is turned by 180 degrees if needed.
+Then the speed loop runs from standstill; no open-loop ramp.
+
+Measured: from start errors of 30 to 85 degrees the estimate settles on the
+rotor within 5-15 ms and 1-2 degrees; polarity right in every run. The
+motor holds 0 Hz, runs 10-40 Hz both ways and reverses through zero; a
+4 min demo soak with HFI starts: 9 starts, 0 failed, 0 faults. At 20 Hz
+el the speed estimate shows the cogging (6 times the electrical
+frequency, 3.4-3.7 Hz on both the back-EMF observer and HFI: real) and,
+on HFI only, parts at 2 and 4 times (2.5 and 1.3 Hz: the saliency changes
+with the rotor's position, about +-3.6 degrees of angle error). A 3.5 V
+injection didn't change them (not the inverter's dead time).
 
 **The song.** After the 80 Hz segment the demo plays Ode to Joy: every note
 is a step of the speed reference (no ramp, with fractional Hz so the notes

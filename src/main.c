@@ -88,10 +88,11 @@ static sal_t sal;
 static volatile uint16_t sal_mode;
 static volatile int16_t sal_done;          /* 1 measured, -2 fault */
 static uint16_t sal_al;                     /* alignment angle: +90 degrees per run */
+static uint16_t sal_auto;                   /* commissioning: then the start */
 static volatile int16_t ident_done;         /* 1 measured, -1 unusable, -2 fault */
-/* Commissioning: the first start after reset identifies Rs and Ld first
- * (ident_auto: then starts as asked); Ke follows from the observer while
- * running. The defaults only have to be close enough to start. */
+/* Commissioning: the first start after reset identifies Rs and Ld, then
+ * the saliency (Lq; HFI start if enough), then starts as asked
+ * (ident_auto, sal_auto); Ke follows from the observer while running. The defaults only have to be close enough to start. */
 static uint16_t commissioned, ident_auto, ident_tries;
 
 /* Speed step test and inertia estimate (command w; spd_auto: a probe of
@@ -483,7 +484,9 @@ __attribute__((interrupt)) void __vec_30(void)
             pwm_outputs(1);
         } else if (calib_n == 256 && ident_req) {
             foc_init(&foc, FOC_BENCH, &gains);
-            if (sal_mode)
+            if (sal_mode == 2)
+                sal_track_start(&sal, IDENT_I1, 9, IDENT_I2);         /* 90 degrees: the rotor stays */
+            else if (sal_mode)
                 sal_start(&sal, IDENT_I1, SAL_U, sal_al);
             else
                 ident_start(&ident, IDENT_I1, IDENT_I2);
@@ -635,7 +638,7 @@ static void status(void)
     print_scaled(t_iq, (int16_t)(I_MAX_A * 100));
     printf(" | observer %d Hz, BEMF ", t_obs);
     print_scaled(t_ed, 3510);
-    printf(" V | isr %u cyc | faults %x", isr_cycles, faults);
+    printf(" V | isr %u cyc | faults %x%s", isr_cycles, faults, foc.hfi ? " | HFI" : "");
     if (t_udc_min != 32767) {
         printf(" | Udc min ");
         print_scaled(t_udc_min, (int16_t)(U_DCB_MAX_V * 100 * 32768.0 / 32760.0));
@@ -716,7 +719,8 @@ int main(void)
     DSC_REG16(SIM_PCE0) |= PCE0_GPIOF_BIT;
     printf("\npmsm-foc: Linix 45ZWN24-40 on FRDM-MC-LVPMSM, 10 kHz PWM\n");
     printf("commands: r run, s stop, +/- speed, m mode, c clear fault, d demo, ? status, i identify, p params,\n"
-           "          w speed step test, a adaptation on/off, u autotune again, l log the next start\n");
+           "          w speed step test, a adaptation on/off, u autotune again, l log 1.5 s (or the next start),\n"
+           "          h saliency test, j HFI test\n");
     motor = MOTOR_LINIX_45ZWN24_40;
     tuning = TUNING_DEFAULT;
     jl_init(&jl);
@@ -847,6 +851,19 @@ int main(void)
                 printf("saliency: stop first and clear faults (s, c)\n");
             }
             break;
+        case 'j':
+            if (state == ST_RUN || state == ST_ALIGN)
+                stop();
+            if (state == ST_STOP && !faults && !bench_req && !ident_req) {
+                printf("HFI tracking test: rotor at 90 deg, estimate started 60/-60/30/-30/85 deg off, 0.3 s each\n");
+                sal_done = 0;
+                sal_mode = 2;
+                ident_req = 1;
+                run_req = 1;
+            } else {
+                printf("HFI test: stop first and clear faults (s, c)\n");
+            }
+            break;
         case 'a':
             adapt = !adapt;
             if (!adapt) {
@@ -874,10 +891,10 @@ int main(void)
             }
             break;
         case 'l':
-            if (state == ST_STOP && !spd_on) {
+            if ((state == ST_STOP || state == ST_RUN) && !spd_on && !slog_on) {
                 slog_idx = slog_sw = slog_div = 0;
                 slog_on = 1;
-                printf("start log armed: r to start\n");
+                printf(state == ST_RUN ? "logging 1.5 s\n" : "start log armed: r to start\n");
             }
             break;
         case 'p':
@@ -942,11 +959,21 @@ int main(void)
             printf("\nSPD END\n");
         }
         if (sal_done) {
-            printf("saliency: aligned at %u deg\n", sal.al_ang * 10);
-            params_sal_report(&sal, sal_done);
-            sal_al = (uint16_t)((sal_al + 9) % SAL_NANG);
+            if (sal_mode == 2) {
+                params_hfi_report(&sal, sal_done);
+            } else {
+                printf("saliency: aligned at %u deg\n", sal.al_ang * 10);
+                params_sal_report(&sal, sal_done, &motor, &tuning, &gains);
+                sal_al = (uint16_t)((sal_al + 9) % SAL_NANG);
+            }
+            int16_t d = sal_done;
             sal_done = 0;
             sal_mode = 0;
+            if (sal_auto) {
+                sal_auto = 0;
+                if (d != -2 && !faults && state == ST_STOP)
+                    run_req = 1;                    /* the start it came before */
+            }
         }
         if (ident_done) {
             int16_t d = ident_done;
@@ -956,8 +983,14 @@ int main(void)
                 commissioned = 1;                   /* unusable: stays on the defaults */
             if (ident_auto) {
                 ident_auto = 0;
-                if (d != -2 && !faults && state == ST_STOP)
-                    run_req = 1;                    /* the start it came before */
+                if (d != -2 && !faults && state == ST_STOP) {
+                    /* then the saliency (Lq, HFI or not), then the start */
+                    sal_auto = 1;
+                    sal_done = 0;
+                    sal_mode = 1;
+                    ident_req = 1;
+                    run_req = 1;
+                }
             }
         }
         if (bench_done) {

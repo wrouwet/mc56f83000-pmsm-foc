@@ -57,6 +57,16 @@ typedef struct {
     int32_t inv_bemf;                   /* 2^24 / |e_delta|, 0 below the threshold */
     int16_t limq;                       /* q-axis voltage limit */
     uint16_t stalled;                   /* output: the rotor isn't following */
+    /* high-frequency injection: a +-hf_u square wave at half the PWM rate
+     * on the estimated d axis; the current loops see the mean of two
+     * samples, the tracking observer the angle error from the change */
+    uint16_t hfi;                       /* injection and HFI tracking on */
+    int16_t hf_sgn;                     /* this tick's injection: + (1) or - (0) */
+    int16_t hd_prev, hq_prev;           /* last sample's currents, estimated frame */
+    int16_t hd, hq;                     /* their change over the period */
+    int16_t hf_amp;                     /* |hd| low-passed */
+    int32_t hf_inv;                     /* 2^24 / hf_amp (slow), 0 if too small */
+    int32_t pol_p, pol_m;               /* start: sum |hd| at +i_pol, at -i_pol */
     /* speed loop */
     pi_t pis;
     uint16_t tick, phase_ticks;

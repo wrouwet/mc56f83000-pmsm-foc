@@ -31,6 +31,10 @@ typedef struct {
     float sp_weight;            /* speed reference weight on the proportional
                                  * term, 0..1 (1: plain PI); also tuned */
     float os_max;               /* %, the autotuner's overshoot limit */
+    float u_hfi;                /* V, high-frequency injection amplitude */
+    float hfi_hz;               /* HFI below 0.75 of this, the back-EMF observer
+                                 * above 1.25 (electrical Hz); 0: open-loop start */
+    float i_pol;                /* A, the polarity test's d current pulses */
 } tuning_t;
 
 /* The fixed-point values the fast loop and the observer use (Q15 of the
@@ -46,6 +50,11 @@ typedef struct {
     int16_t spd_zf;                         /* reference prefilter per ms (speed_zf) */
     int16_t spd_b;                          /* sp_weight, Q8 */
     int16_t merge_hz;
+    int16_t hf_u;                           /* injection amplitude */
+    int16_t hf_k;                           /* Q12: (Lq + Ld) / (2 (Lq - Ld)), angle per
+                                             * cross / along current change */
+    int16_t hf_on_hz, hf_off_hz;            /* 0: no HFI start (open-loop ramp) */
+    int16_t i_pol;
 } foc_gains_t;
 
 /* Fills g from m and t. Returns 0, or a message naming the first value

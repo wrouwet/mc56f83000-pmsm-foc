@@ -104,6 +104,12 @@ void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
     f->spd_ref = f->spd_flt = 0;
     f->iq_dist = 0;
     f->speed_req_frac = 0;
+    f->hfi = 0;
+    f->hf_sgn = 1;
+    f->hd_prev = f->hq_prev = f->hd = f->hq = 0;
+    f->hf_amp = 0;
+    f->hf_inv = 0;
+    f->pol_p = f->pol_m = 0;
     pi_init(&f->pid, g->kp_d, g->ki_d);
     f->cpd = (dsp_pi_t){g->kp_d, g->ki_d, 0, 0, 0, 0, 0};
     f->cpq = (dsp_pi_t){g->kp_q, g->ki_q, 0, 0, 0, 0, 0};
@@ -139,9 +145,11 @@ void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
     f->c = 32767;
 }
 
+static void track(foc_t *f, int16_t err);
+
 /* Back-EMF observer in the estimated frame and tracking observer. ia, ib
  * are alpha-beta currents; u the voltage applied over the coming period. */
-static void observer(foc_t *f, int16_t ial, int16_t ibe)
+static int16_t observer(foc_t *f, int16_t ial, int16_t ibe)
 {
     uint16_t th = (uint16_t)(f->th_est >> 16);
     int16_t s = foc_sin(th), c = foc_cos(th);
@@ -181,8 +189,13 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
         if (f->w_est < 0)
             err = (int16_t)-err;
     }
-    f->th_err = err;
-    if (!f->sensorless && f->kind != FOC_OPENLOOP) {
+    return err;
+}
+
+/* Tracking observer: angle error (Q15 of 1 rad) to speed and angle. */
+static void track(foc_t *f, int16_t err)
+{
+    if (!f->sensorless && f->kind != FOC_OPENLOOP && !f->hfi) {
         /* Start-up: the ramp's speed preloads the tracking observer, so
          * only the angle has to converge (Hz << 16 to Q15 of F_SCALE). */
         f->w_integ = f->f_ol * 41;
@@ -197,6 +210,25 @@ static void observer(foc_t *f, int16_t ial, int16_t ibe)
     f->w_est = sat16((((int32_t)f->g.kp_t * err) >> 15) + (f->w_integ >> 15));
     f->th_est += (uint32_t)((int32_t)f->w_est * TH_PER_W);
     f->w_filt = (int16_t)(f->w_filt + ((f->w_est - f->w_filt) >> 5));
+}
+
+/* HFI: the angle error from the response to the injection. The change
+ * across the estimate, signed by the change along it, over the change
+ * along it, is (Lq - Ld) / (Lq + Ld) sin 2 dtheta; times hf_k the error in
+ * radians (for small errors; the rotor's d and -d axes both attract). */
+static void hfi_track(foc_t *f)
+{
+    int16_t a = f->hd < 0 ? (int16_t)-f->hd : f->hd;
+    f->hf_amp = (int16_t)(f->hf_amp + ((a - f->hf_amp) >> 6));
+    int16_t err = 0;
+    if (f->hf_inv) {
+        int16_t x = f->hd < 0 ? (int16_t)-f->hq : f->hq;
+        int32_t e = (((int32_t)x * f->hf_inv) >> 9);        /* Q15 of x / amp */
+        e = (e * f->g.hf_k) >> 12;
+        err = e > 16384 ? 16384 : e < -16384 ? -16384 : (int16_t)e;
+    }
+    f->th_err = err;
+    track(f, err);
 }
 
 /* The current path with the library's assembly kernels (libs/core):
@@ -216,6 +248,17 @@ void foc_current(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
     f->ub_prev = f->ubeta;
     if (f->kind != FOC_SCALAR) {
         dsp_park_asm(&iab, &sc, &idq);
+        if (f->hfi) {
+            /* The injection's ripple swings between two samples: their
+             * mean is the fundamental, their difference the response. */
+            int16_t d = idq.d, q = idq.q;
+            f->hd = (int16_t)(d - f->hd_prev);
+            f->hq = (int16_t)(q - f->hq_prev);
+            idq.d = (int16_t)(((int32_t)d + f->hd_prev) >> 1);
+            idq.q = (int16_t)(((int32_t)q + f->hq_prev) >> 1);
+            f->hd_prev = d;
+            f->hq_prev = q;
+        }
         f->id = idq.d;
         f->iq = idq.q;
         f->cpd.upper = f->lim;
@@ -225,6 +268,11 @@ void foc_current(foc_t *f, int16_t ia, int16_t ib, int16_t ic, int16_t duty[3])
         f->cpq.upper = limq;
         f->cpq.lower = (int16_t)-limq;
         f->uq = dsp_pi_asm(&f->cpq, sat16((int32_t)f->iq_ref - f->iq));
+    }
+    if (f->hfi) {
+        int32_t u = (int32_t)f->ud + (f->hf_sgn ? f->g.hf_u : -f->g.hf_u);
+        f->ud = (int16_t)(u > f->lim ? f->lim : u < -f->lim ? -f->lim : u);
+        f->hf_sgn = !f->hf_sgn;
     }
     udq.d = f->ud;
     udq.q = f->uq;
@@ -270,6 +318,8 @@ void foc_update(foc_t *f)
     } else if (f->slow == 6) {
         int16_t den = f->w_est >= 0 ? f->ed : (int16_t)-f->ed;
         f->inv_bemf = den > VOLTS(0.15) ? (1L << 24) / den : 0;
+    } else if (f->slow == 8 && f->hfi) {
+        f->hf_inv = f->hf_amp > 100 ? (1L << 24) / f->hf_amp : 0;
     }
 
     if (f->phase_ticks < FOC_ALIGN_TICKS)
@@ -291,11 +341,24 @@ void foc_update(foc_t *f)
     }
     uint16_t dth_ol = aligning ? 0 : (uint16_t)(((f->f_ol >> 4) * 105) >> 16);
     if (f->kind == FOC_BENCH) {
+        if (f->hfi) {                                           /* HFI tests: its angle */
+            hfi_track(f);
+            th = (uint16_t)((f->th_est >> 16) + (((int32_t)f->w_est * TH_PER_W) >> 16));
+            f->s = foc_sin(th);
+            f->c = foc_cos(th);
+            return;
+        }
         f->s = 0;                                               /* angle 0 */
         f->c = 32767;
         return;
     }
-    observer(f, f->ial, f->ibe);
+    int16_t err_b = observer(f, f->ial, f->ibe);
+    if (f->hfi)
+        hfi_track(f);                   /* below hf_on_hz .. hf_off_hz: the injection's angle */
+    else {
+        f->th_err = err_b;
+        track(f, err_b);
+    }
     uint16_t dth_obs = (uint16_t)(((int32_t)f->w_est * TH_PER_W) >> 16);
 
     if (f->kind == FOC_SCALAR) {
@@ -309,7 +372,41 @@ void foc_update(foc_t *f)
         f->uq = 0;
         f->speed_hz = (int16_t)(f->f_ol >> 16);
     } else {
-        if (aligning) {
+        if (aligning && f->kind == FOC_SENSORLESS && f->g.hf_on_hz) {
+            /* HFI start: 0.2 s for the injection's angle to settle on the
+             * rotor's d or -d axis, 8 alternating 5 ms d current pulses
+             * (the one that adds to the magnet's flux saturates the iron,
+             * the ripple grows; short: -d is an unstable position), the
+             * estimate turned by 180 degrees if it is on -d, 60 ms more. */
+            uint16_t t = f->phase_ticks;
+            f->hfi = 1;
+            f->iq_ref = 0;
+            f->id_ref = 0;
+            if (t >= 2000 && t < 2400) {
+                uint16_t p = (uint16_t)((t - 2000) / 50);
+                f->id_ref = (p & 1) ? (int16_t)-f->g.i_pol : f->g.i_pol;
+                if ((t - 2000) % 50 >= 20) {
+                    int16_t a = f->hd < 0 ? (int16_t)-f->hd : f->hd;
+                    if (p & 1)
+                        f->pol_m += a;
+                    else
+                        f->pol_p += a;
+                }
+            } else if (t == 2400 && f->pol_p < f->pol_m) {
+                f->th_est += 0x80000000UL;
+            }
+            th = (uint16_t)(f->th_est >> 16);
+            dth = dth_obs;
+            if (t == FOC_ALIGN_TICKS - 1) {
+                /* The speed loop from standstill on the injection's angle. */
+                f->sensorless = 1;
+                f->blend = 2048;
+                f->th_off = 0;
+                f->pis.integ = 0;
+                f->spd_ref = f->spd_flt = 0;
+                f->w_integ = 0;
+            }
+        } else if (aligning) {
             th = 0;
             f->id_ref = (int16_t)((int32_t)f->g.i_align * f->phase_ticks / FOC_ALIGN_TICKS);
             f->iq_ref = 0;
@@ -355,11 +452,26 @@ void foc_update(foc_t *f)
             dth = dth_obs;
             f->id_ref = 0;
             f->speed_hz = (int16_t)(((int32_t)f->w_filt * 400) >> 15);
-            /* Stall: speed estimate far below the observer's lower limit, or
-             * the back-EMF not on the delta axis, for 0.2 s. */
             int16_t sp = f->speed_hz < 0 ? (int16_t)-f->speed_hz : f->speed_hz;
             int16_t ed = f->speed_hz < 0 ? (int16_t)-f->ed : f->ed;
-            if (sp < f->g.merge_hz / 3 || ed < VOLTS(0.3))
+            /* HFI below hf_on_hz, the back-EMF above hf_off_hz (with the
+             * back-EMF on the delta axis); in between, as it was. By the
+             * ramped reference: the estimate's ripple (+-5 Hz at 20 Hz)
+             * switched back and forth. */
+            if (f->g.hf_on_hz) {
+                int16_t sr = (int16_t)((f->spd_ref < 0 ? -f->spd_ref : f->spd_ref) >> 16);
+                if (f->hfi && sr > f->g.hf_off_hz && sp > f->g.hf_on_hz && f->inv_bemf) {
+                    f->hfi = 0;
+                } else if (!f->hfi && sr < f->g.hf_on_hz) {
+                    f->hd_prev = f->id;
+                    f->hq_prev = f->iq;
+                    f->hfi = 1;
+                }
+            }
+            /* Stall: speed estimate far below the observer's lower limit, or
+             * the back-EMF not on the delta axis, for 0.2 s (on the back-EMF
+             * only). */
+            if (!f->hfi && (sp < f->g.merge_hz / 3 || ed < VOLTS(0.3)))
                 f->stall_ticks++;
             else if (f->stall_ticks)
                 f->stall_ticks--;
@@ -405,8 +517,10 @@ void foc_update(foc_t *f)
                 if (e < -3200)
                     e = -3200;
                 /* Motoring up to iq_max, braking up to iq_regen. */
-                int32_t hi = f->speed_hz >= 0 ? f->g.iq_max : f->g.iq_regen;
-                int32_t lo = f->speed_hz >= 0 ? -f->g.iq_regen : -f->g.iq_max;
+                /* (At standstill, from HFI, the direction asked for.) */
+                int fwd = f->speed_hz > 0 || (f->speed_hz == 0 && f->spd_ref >= 0);
+                int32_t hi = fwd ? f->g.iq_max : f->g.iq_regen;
+                int32_t lo = fwd ? -f->g.iq_regen : -f->g.iq_max;
                 /* Conditional integration: no integrating further into a
                  * limit (the braking limit is low), so the integral
                  * doesn't wind up and overshoot afterwards. */

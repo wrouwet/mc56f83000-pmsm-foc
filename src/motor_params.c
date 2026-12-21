@@ -29,6 +29,8 @@ const tuning_t TUNING_DEFAULT = {
      * that overshoots about 27 %; the autotuner finds ki_ratio and
      * sp_weight for os_max. */
     .f_speed_hz = 10, .ki_ratio = 1, .sp_weight = 1, .os_max = 10,
+    /* 2 V at 5 kHz: 0.33 A p-p of ripple at 0.8 mH (saliency test) */
+    .u_hfi = 2.0f, .hfi_hz = 20, .i_pol = 1.0f,
 };
 
 int16_t speed_zf(int32_t kp, int32_t ki)
@@ -109,5 +111,12 @@ const char *foc_gains_compute(foc_gains_t *g, const motor_t *m, const tuning_t *
     if (!(m->ke > 0) || !(t->e_merge > 0))
         return "e_merge / Ke";
     g->merge_hz = q(merge_hz(m, t), "merge_hz");
+    g->hf_u = q(t->u_hfi / (float)FOC_U_SCALE * 32768, "hf_u");
+    /* Square-wave injection along the estimate: the change across it over
+     * the change along it is (Lq - Ld) / (Lq + Ld) sin 2 dtheta. */
+    g->hf_k = m->lq > m->ld * 1.1f ? q((m->lq + m->ld) / (2 * (m->lq - m->ld)) * 4096, "hf_k") : 0;
+    g->hf_on_hz = g->hf_k && t->hfi_hz > 0 ? q(0.75f * t->hfi_hz, "hf_on_hz") : 0;
+    g->hf_off_hz = g->hf_k && t->hfi_hz > 0 ? q(1.25f * t->hfi_hz, "hf_off_hz") : 0;
+    g->i_pol = q(t->i_pol * i_q15, "i_pol");
     return err;
 }

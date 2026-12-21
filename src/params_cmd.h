@@ -27,6 +27,10 @@ void params_print_autotune(const autotune_t *a, float os_max);
 /* The start-up parameters in use (merge_hz: the switch-over speed). */
 void params_print_startup(const startup_t *s, int16_t merge_hz);
 /* After the saliency test (done: 1 measured, -2 fault): the raw sums and
- * L(theta), Ld, Lq. */
-void params_sal_report(const sal_t *s, int16_t done);
+ * L(theta), Ld, Lq; the measured Lq / Ld applied to m (Lq from the
+ * identified Ld) and g: the q current loop and HFI (on above 1.1). */
+void params_sal_report(const sal_t *s, int16_t done, motor_t *m, const tuning_t *t,
+                       foc_gains_t *g);
+/* After the HFI tracking test: the logged estimate per start offset. */
+void params_hfi_report(const sal_t *s, int16_t done);
 #endif

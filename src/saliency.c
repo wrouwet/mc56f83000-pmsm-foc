@@ -10,14 +10,29 @@
  * foc_init restores the gains at the next start. */
 #include "saliency.h"
 
-enum { SA_ALIGN, SA_ZERO, SA_INJ };
+enum { SA_ALIGN, SA_ZERO, SA_INJ, SA_TRACK, SA_POL };
+
+const int16_t sal_offset_deg[SAL_NOFF] = {60, -60, 30, -30, 85};
 
 #define T_RAMP          2500
 #define T_ALIGN         5000
 #define T_ZERO          500
 
+void sal_track_start(sal_t *s, int16_t i_align, uint16_t al_ang, int16_t i_pol)
+{
+    sal_start(s, i_align, 0, al_ang);
+    s->mode = 1;
+    s->off = 0;
+    s->pol_run = 0;
+    s->i_pol = i_pol;
+    for (uint16_t r = 0; r < 2; r++)
+        for (uint16_t k = 0; k < 2; k++)
+            s->pol[r][k] = 0;
+}
+
 void sal_start(sal_t *s, int16_t i_align, int16_t u, uint16_t al_ang)
 {
+    s->mode = 0;
     s->al_ang = al_ang;
     s->step = SA_ALIGN;
     s->tick = 0;
@@ -48,7 +63,12 @@ int sal_step(sal_t *s, foc_t *f)
         break;
     case SA_ZERO:
         f->id_ref = 0;
-        if (++s->tick >= T_ZERO) {
+        if (++s->tick >= T_ZERO && s->mode == 1) {
+            s->tick = 0;
+            s->step = SA_TRACK;
+            break;
+        }
+        if (s->tick >= T_ZERO) {
             s->tick = 0;
             f->cpd.kp = f->cpd.ki = 0;
             f->cpq.kp = f->cpq.ki = 0;
@@ -75,6 +95,55 @@ int sal_step(sal_t *s, foc_t *f)
         int16_t u = s->tick == 0 ? (int16_t)(s->u >> 1) : (s->tick & 1) ? (int16_t)-s->u : s->u;
         f->cpd.integ = (int32_t)u << 16;
         break;
+    }
+    case SA_TRACK: {
+        f->id_ref = 0;
+        uint16_t al = (uint16_t)((uint32_t)s->al_ang * 65536 / SAL_NANG);
+        if (s->tick == 0) {
+            f->th_est = (uint32_t)(uint16_t)(al + (int16_t)((int32_t)sal_offset_deg[s->off] * 32768 / 180)) << 16;
+            f->w_integ = 0;
+            f->w_est = 0;
+            f->hfi = 1;
+        }
+        if (s->tick % 50 == 49)
+            s->log[s->off][s->tick / 50] = (int16_t)((uint16_t)(f->th_est >> 16) - al);
+        if (++s->tick >= SAL_NLOG * 50) {
+            s->tick = 0;
+            if (++s->off >= SAL_NOFF)
+                s->step = SA_POL;
+        }
+        return 0;                   /* foc_update sets the HFI angle */
+    }
+    case SA_POL: {
+        /* 100 ms tracking from 0 or 180 degrees off, then SAL_POL_P pulses
+         * of +i and -i on the estimated d axis, 5 ms each, |hd| summed over
+         * the last 3 ms of each: the d current that adds to the magnet's
+         * flux saturates the iron more, the ripple grows. Short: -i on the
+         * rotor's d axis is an unstable position, 30 ms pulses turned it
+         * over. */
+        uint16_t al = (uint16_t)((uint32_t)s->al_ang * 65536 / SAL_NANG);
+        if (s->tick == 0) {
+            f->th_est = (uint32_t)(uint16_t)(al + (s->pol_run ? 32768u : 0u)) << 16;
+            f->w_integ = 0;
+            f->w_est = 0;
+        }
+        f->id_ref = 0;
+        if (s->tick >= 1000) {
+            uint16_t p = (uint16_t)((s->tick - 1000) / SAL_POL_T), t = (uint16_t)((s->tick - 1000) % SAL_POL_T);
+            f->id_ref = (p & 1) ? (int16_t)-s->i_pol : s->i_pol;
+            if (t >= SAL_POL_T - SAL_POL_N)
+                s->pol[s->pol_run][p & 1] += f->hd < 0 ? -f->hd : f->hd;
+        }
+        if (++s->tick >= 1000 + SAL_POL_P * SAL_POL_T) {
+            s->pol_end[s->pol_run] = (int16_t)((uint16_t)(f->th_est >> 16) - al);
+            s->tick = 0;
+            if (++s->pol_run >= 2) {
+                f->hfi = 0;
+                f->id_ref = 0;
+                return 1;
+            }
+        }
+        return 0;
     }
     }
     /* foc_update (FOC_BENCH) set angle 0; during the injection, theta. */

@@ -149,7 +149,8 @@ void params_print_startup(const startup_t *s, int16_t merge_hz)
     printf(" A) | switch-over %d Hz | %u starts, %u failed\n", merge_hz, s->starts, s->fails);
 }
 
-void params_sal_report(const sal_t *s, int16_t done)
+void params_sal_report(const sal_t *s, int16_t done, motor_t *m, const tuning_t *t,
+                       foc_gains_t *g)
 {
     sal_result_t r;
     if (done == -2) {
@@ -189,6 +190,45 @@ void params_sal_report(const sal_t *s, int16_t done)
     printf(" | rotor d axis at ");
     print_f(r.theta_d, 1);
     printf(" deg el (or 180 more)\n");
+    float k = r.lq / r.ld;
+    if (!(k >= 1.0f) || !(k <= 3.0f)) {
+        printf("saliency: Lq/Ld out of range; motor data unchanged\n");
+        return;
+    }
+    motor_t mn = *m;
+    foc_gains_t gn;
+    mn.lq = mn.ld * k;
+    e = foc_gains_compute(&gn, &mn, t);
+    if (e) {
+        printf("saliency: gains out of range (%s); motor data unchanged\n", e);
+        return;
+    }
+    *m = mn;
+    *g = gn;
+    printf("saliency: Lq ");
+    print_f(m->lq * 1000, 3);
+    printf(" mH applied; start: %s\n", g->hf_on_hz ? "HFI" : "open-loop ramp (too little saliency for HFI)");
+}
+
+void params_hfi_report(const sal_t *s, int16_t done)
+{
+    if (done == -2) {
+        printf("HFI test: fault\n");
+        return;
+    }
+    for (uint16_t o = 0; o < SAL_NOFF; o++) {
+        printf("HFI %d:", sal_offset_deg[o]);
+        for (uint16_t k = 0; k < SAL_NLOG; k++)
+            printf(" %d", (int16_t)((int32_t)s->log[o][k] * 180 / 32768));
+        printf("\n");
+    }
+    for (uint16_t r = 0; r < 2; r++) {
+        int32_t p = s->pol[r][0], m = s->pol[r][1];
+        printf("HFI polarity run %u: estimate at %d deg | sum |hd| +i %ld, -i %ld | (+ - -) / mean ",
+               r, (int16_t)((int32_t)s->pol_end[r] * 180 / 32768), (long)p, (long)m);
+        print_f((float)(p - m) * 2 / (float)(p + m) * 100, 2);
+        printf(" %% -> %s\n", p > m ? "on +d (north)" : "on -d: flip 180");
+    }
 }
 
 void params_spd_report(const spdtest_t *s, const motor_t *m)

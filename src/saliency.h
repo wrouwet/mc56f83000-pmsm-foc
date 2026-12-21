@@ -14,7 +14,20 @@
 #define SAL_N           64          /* ticks per angle */
 #define SAL_SKIP        4           /* of them, after the angle changes */
 
+#define SAL_NOFF        5           /* HFI tracking test: start offsets */
+#define SAL_NLOG        60          /* angle logged every 5 ms */
+#define SAL_POL_T       50          /* ticks per polarity pulse: short, the rotor */
+#define SAL_POL_N       30          /* doesn't move; the last N summed */
+#define SAL_POL_P       8           /* pulses, alternating +i, -i */
+
 typedef struct {
+    uint16_t mode;                  /* 0: L(theta), 1: HFI tracking test */
+    uint16_t off;                   /* tracking test: the offset in use */
+    uint16_t pol_run;               /* polarity runs: estimate from 0, then 180 deg off */
+    int16_t i_pol;                  /* the polarity pulses' d current */
+    int32_t pol[2][2];              /* sum |hd| at +i, at -i */
+    int16_t pol_end[2];             /* estimate - alignment at the end, Q15 of pi */
+    int16_t log[SAL_NOFF][SAL_NLOG];   /* tracking test: estimate - alignment, Q15 of pi */
     uint16_t step, tick, ang;
     uint16_t al_ang;                /* alignment angle, in SAL_NANG steps */
     int16_t i_al, u;                /* alignment current, injection voltage (Q15) */
@@ -33,6 +46,11 @@ typedef struct {
 } sal_result_t;
 
 void sal_start(sal_t *s, int16_t i_align, int16_t u, uint16_t al_ang);
+/* HFI tracking test: the rotor aligned at al_ang, then the estimate
+ * started SAL_NOFF times from an offset (sal_offset_deg) with the injection
+ * and HFI tracking on, zero current; the estimate logged for 0.3 s each. */
+void sal_track_start(sal_t *s, int16_t i_align, uint16_t al_ang, int16_t i_pol);
+extern const int16_t sal_offset_deg[SAL_NOFF];
 /* Fast loop after foc_update (FOC_BENCH, state ST_IDENT): 0 running, 1 done. */
 int sal_step(sal_t *s, foc_t *f);
 /* Main loop. 0, or what went wrong. */
