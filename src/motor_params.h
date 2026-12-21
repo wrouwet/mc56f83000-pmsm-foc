@@ -35,6 +35,10 @@ typedef struct {
     float hfi_hz;               /* HFI below 0.75 of this, the back-EMF observer
                                  * above 1.25 (electrical Hz); 0: open-loop start */
     float i_pol;                /* A, the polarity test's d current pulses */
+    float if_hz;                /* open-loop current-frequency drive (I/f) up to this
+                                 * request, back to closed loop above 1.5 times;
+                                 * 0: none (needs HFI) */
+    float i_if;                 /* A, its current */
 } tuning_t;
 
 /* The fixed-point values the fast loop and the observer use (Q15 of the
@@ -55,6 +59,8 @@ typedef struct {
                                              * cross / along current change */
     int16_t hf_on_hz, hf_off_hz;            /* 0: no HFI start (open-loop ramp) */
     int16_t i_pol;
+    int32_t if_on, if_off;                  /* I/f: |spd_ref| (Hz << 16) limits, 0: none */
+    int16_t i_if;
 } foc_gains_t;
 
 /* Fills g from m and t. Returns 0, or a message naming the first value

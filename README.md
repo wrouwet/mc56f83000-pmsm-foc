@@ -70,7 +70,7 @@ The console prints a status line five times a second while the motor runs:
 | `u` | autotune the speed loop again, from the values in use |
 | `h` | saliency test (stops the motor first): rotor aligned (90 degrees further each run), then +-2 V at 5 kHz along 36 angles; L(theta), Ld, Lq and the rotor's d axis; about 1 s |
 | `g` | cogging feedforward off / on (kept while off) |
-| `<` / `>` | speed request by 1 Hz |
+| `<` / `>` | speed request by 1 Hz (also `,` / `.`; `=` / `_` work as `+` / `-`: no shift key) |
 | `j` | HFI test (stopped): rotor aligned at 90 degrees, the HFI estimate started 60/-60/30/-30/85 degrees off (0.3 s each), then the polarity test from 0 and from 180 degrees |
 | `l` | log 1.5 s while running, or the next start (stopped; then `r`): speed estimate and iq reference at 1 kHz for 1.5 s from the end of the alignment |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
@@ -343,6 +343,28 @@ demo cycles, the same in both directions. It fades out by 10 Hz.
 
 The iq noise grows (98 -> 131 mA at 2 Hz): the feedforward is the
 current that cancels the cogging.
+
+**I/f at very low speed** (tuning `if_hz` 1 Hz, `i_if` 1 A). Up to 1 Hz
+el (by the ramped reference; back to closed loop above 1.5 Hz) the motor
+runs open loop: 1 A on the d axis of an angle that turns at the requested
+speed, the rotor following it like a stepper (its lag grows with the
+load; at 0 Hz it holds). HFI, injected on that axis, measures the lag
+(+-15 degrees here: the cogging against 1 A), so the angle is known all
+the time; the hand-over back to closed loop starts the speed loop from the
+torque current (1 A times the sine of the lag) and ramps the d current out
+over 50 ms. Polarity: 1 A on the rotor's d axis adds to the magnet's flux
+and HFI's ripple grows (8-16 % here); on -d, an unstable position that
+friction can hold and HFI can't tell from d, it would shrink, and the
+angle is turned by 180 degrees (a start whose polarity was wrong ended
+with the speed loop pushing backwards). The demo crawls at +-1 Hz on it.
+
+**Rs while running** (`src/ident.c` rsp_*). Every 60 s at a steady 40-100 Hz
+on the back-EMF, the d current goes to 0.5 A, then 1.0 A, 150 ms each (the
+same sign: the inverter's dead-time voltage cancels, as at standstill; a d
+current makes no torque, the speed doesn't notice); Rs = delta ud /
+delta id, smoothed into the motor data and the observer's and the current
+loops' gains while running. `p` shows the change since commissioning as a
+temperature rise (copper, 0.393 %/K).
 
 **The song.** After the 80 Hz segment the demo plays Ode to Joy: every note
 is a step of the speed reference (no ramp, with fractional Hz so the notes

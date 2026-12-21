@@ -37,4 +37,6 @@ void params_hfi_report(const sal_t *s, int16_t done);
 void params_print_hfimap(const int16_t hc[4], uint32_t n);
 /* The cogging feedforward (q current for cos / sin 6, 12 theta), n samples. */
 void params_print_cogging(const int16_t cf[4], uint32_t n);
+/* Rs tracking: the last probe (0: none), Rs in use, at commissioning, probes used. */
+void params_print_rs(float probe, float rs, float rs0, uint16_t n);
 #endif

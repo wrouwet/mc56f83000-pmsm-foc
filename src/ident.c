@@ -93,6 +93,47 @@ int ident_step(ident_t *s, foc_t *f)
     return 0;
 }
 
+void rsp_start(rsp_t *s, int16_t i1_ref, int16_t i2_ref)
+{
+    s->tick = 0;
+    s->i1_ref = i1_ref;
+    s->i2_ref = i2_ref;
+    s->su = s->si = 0;
+}
+
+int rsp_tick(rsp_t *s, foc_t *f)
+{
+    uint16_t t = s->tick % RSP_T;
+    f->id_ref = s->tick < RSP_T ? s->i1_ref : s->i2_ref;
+    if (t >= RSP_T - RSP_AVG) {
+        s->su += f->ud;
+        s->si += f->id;
+    }
+    if (t == RSP_T - 1) {
+        int16_t u = (int16_t)(s->su / RSP_AVG), i = (int16_t)(s->si / RSP_AVG);
+        s->su = s->si = 0;
+        if (s->tick < RSP_T) {
+            s->u1 = u;
+            s->i1 = i;
+        } else {
+            s->u2 = u;
+            s->i2 = i;
+            f->id_ref = 0;
+            return 1;
+        }
+    }
+    s->tick++;
+    return 0;
+}
+
+float rsp_result(const rsp_t *s)
+{
+    const float u = (float)FOC_U_SCALE / 32768, i = (float)FOC_I_SCALE / 32768;
+    if (s->i2 - s->i1 < 400)                    /* 0.1 A */
+        return 0;
+    return (float)(s->u2 - s->u1) * u / ((float)(s->i2 - s->i1) * i);
+}
+
 /* Time (ticks, interpolated) at which the logged rise first reaches y. */
 static float crossing(const int16_t *v, float y)
 {

@@ -118,6 +118,8 @@ void foc_init(foc_t *f, uint16_t kind, const foc_gains_t *g)
     f->hn = 0;
     f->h_req = 0;
     f->hf_mix = 0;
+    f->iff = f->if_t = 0;
+    f->if_iq0 = f->if_d0 = 0;
     for (uint16_t k = 0; k < 4; k++)
         f->ca[k] = 0;                   /* cf, c_learn: kept (the main loop's) */
     f->cn = 0;
@@ -375,7 +377,16 @@ void foc_update(foc_t *f)
         return;
     }
     int16_t err_b = observer(f, f->ial, f->ibe);
-    if (f->hfi) {
+    if (f->iff == 1) {
+        /* I/f: HFI on the open-loop axis measures the rotor's lag behind
+         * it (small: the current is many times the load's); the estimate
+         * is the open-loop angle plus it, its speed the open-loop speed. */
+        hfi_track(f);
+        f->th_est = f->th_ol + (uint32_t)((int32_t)f->th_err * 20861);    /* Q15 rad to 2^32 */
+        f->w_integ = f->f_ol * 41;
+        f->w_est = sat16(f->w_integ >> 15);
+        f->w_filt = (int16_t)(f->w_filt + ((f->w_est - f->w_filt) >> 5));
+    } else if (f->hfi) {
         hfi_track(f);                   /* below hf_on_hz .. hf_off_hz: the injection's angle */
         /* Learning HFI's error map while the back-EMF also sees the rotor
          * (12 .. 30 Hz): the difference of the two errors is HFI's error
@@ -514,6 +525,34 @@ void foc_update(foc_t *f)
                             (int16_t)(((int32_t)f->th_off * (2048 - f->blend)) >> 11));
             dth = dth_obs;
             f->id_ref = 0;
+            /* I/f up to if_on (by the ramped reference), closed loop again
+             * above if_off; only on HFI (it keeps the angle). */
+            if (f->g.if_on) {
+                int32_t ar = f->spd_ref < 0 ? -f->spd_ref : f->spd_ref;
+                if (!f->iff && f->hfi && !f->hf_mix && ar <= f->g.if_on) {
+                    f->iff = 1;
+                    f->if_t = 0;
+                    f->th_ol = f->th_est;               /* the current on the rotor's d axis */
+                    f->if_iq0 = f->iq_ref;
+                    f->if_amp0 = f->hf_amp;
+                } else if (f->iff == 1 && ar > f->g.if_off) {
+                    /* back to the HFI estimate's frame: the current there
+                     * is i_if at the lag; its q part, the torque, starts
+                     * the speed loop, its d part ramps out */
+                    int16_t d = (int16_t)((uint16_t)(f->th_ol >> 16) - (uint16_t)(f->th_est >> 16));
+                    int32_t iq = ((int32_t)f->g.i_if * foc_sin((uint16_t)d)) >> 15;
+                    f->if_d0 = (int16_t)(((int32_t)f->g.i_if * foc_cos((uint16_t)d)) >> 15);
+                    f->pis.integ = iq << 12;
+                    f->spd_flt = f->spd_ref;
+                    f->iff = 2;
+                    f->if_t = 0;
+                }
+            }
+            if (f->iff == 1) {
+                f->f_ol = f->spd_ref;              /* follows the ramped reference */
+                th = (uint16_t)(f->th_ol >> 16);
+                dth = dth_ol;
+            }
             f->speed_hz = (int16_t)(((int32_t)f->w_filt * 400) >> 15);
             int16_t sp = f->speed_hz < 0 ? (int16_t)-f->speed_hz : f->speed_hz;
             int16_t ed = f->speed_hz < 0 ? (int16_t)-f->ed : f->ed;
@@ -531,6 +570,8 @@ void foc_update(foc_t *f)
                     f->hfi = 1;
                 }
             }
+            if (f->iff == 1)
+                f->speed_hz = (int16_t)(f->f_ol >> 16);
             /* Stall: speed estimate far below the observer's lower limit, or
              * the back-EMF not on the delta axis, for 0.2 s (on the back-EMF
              * only). */
@@ -632,7 +673,7 @@ void foc_update(foc_t *f)
                 t[2] = (int16_t)(mul(t[0], t[0]) - mul(t[1], t[1]));        /* 12 theta */
                 t[3] = (int16_t)(2 * mul(t[1], t[0]));
                 int16_t w = f->speed_hz < 0 ? (int16_t)-f->speed_hz : f->speed_hz;
-                if (f->c_learn && f->spd_ref != 0 && sr <= 2 && w <= 10 && f->cn < 60000) {
+                if (f->c_learn && !f->iff && f->spd_ref != 0 && sr <= 2 && w <= 10 && f->cn < 60000) {
                     for (uint16_t k = 0; k < 4; k++)
                         f->ca[k] += ((int32_t)iq * t[k]) >> 15;
                     f->cn++;
@@ -648,6 +689,34 @@ void foc_update(foc_t *f)
                 }
                 iq += f->iq_dist;
                 f->iq_ref = (int16_t)(iq > hi ? hi : iq < lo ? lo : iq);
+            }
+            /* I/f: the current in, over 50 ms (from the speed loop's q
+             * current), held; the speed loop kept at the torque current,
+             * i_if times the sine of the lag (no windup, the handover's
+             * starting point). Leaving: the d part out over 50 ms. */
+            if (f->iff == 1) {
+                if (f->if_t < 1000)
+                    f->if_t++;
+                uint16_t t = f->if_t < 500 ? f->if_t : 500;
+                f->id_ref = (int16_t)(((int32_t)f->g.i_if * t) / 500);
+                f->iq_ref = (int16_t)(((int32_t)f->if_iq0 * (500 - t)) / 500);
+                /* Polarity, 50 ms after the current is in: i_if on the
+                 * rotor's d axis adds to the magnet's flux, the iron
+                 * saturates, HFI's ripple grows (by about 9 %); on -d (an
+                 * unstable position, but friction can hold the rotor there,
+                 * and HFI can't tell -d from d) it shrinks: then turn by
+                 * 180 degrees. */
+                if (f->if_t == 999 && f->hf_amp < f->if_amp0) {
+                    f->th_ol += 0x80000000UL;
+                    f->if_flips++;
+                }
+                int16_t d = (int16_t)((uint16_t)(f->th_ol >> 16) - (uint16_t)(f->th_est >> 16));
+                f->pis.integ = (((int32_t)f->g.i_if * foc_sin((uint16_t)d)) >> 15) << 12;
+                f->spd_flt = f->spd_ref;
+            } else if (f->iff == 2) {
+                f->id_ref = (int16_t)(((int32_t)f->if_d0 * (500 - f->if_t)) / 500);
+                if (++f->if_t >= 500)
+                    f->iff = 0;
             }
         }
     }

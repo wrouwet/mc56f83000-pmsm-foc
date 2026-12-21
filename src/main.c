@@ -39,8 +39,8 @@
  * direction it runs in) and duration in 0.2 s ticks (the song: its own). */
 #define SONG 999
 static const struct { int16_t hz; uint16_t ticks; } demo[] = {
-    {2, 20}, {10, 15}, {20, 15}, {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {SONG, 0}, {0, 15},
-    {-2, 20}, {-10, 15}, {-20, 15}, {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
+    {1, 15}, {2, 20}, {10, 15}, {20, 15}, {60, 25}, {100, 20}, {120, 20}, {40, 25}, {80, 20}, {SONG, 0}, {0, 15},
+    {-1, 15}, {-2, 20}, {-10, 15}, {-20, 15}, {-60, 25}, {-100, 20}, {-40, 20}, {0, 15},
 };
 
 /* The demo's song: Ode to Joy (Beethoven), every note a step of the speed
@@ -113,6 +113,12 @@ static startup_t su;
 /* HFI's error map, learned (hl_n: samples so far). */
 static uint32_t hl_n;
 static uint32_t cl_n;                       /* cogging feedforward: samples learned */
+/* Rs while running (ident.h rsp_*): every 60 s at a steady 40-100 Hz on
+ * the back-EMF; rs0: the value at commissioning (temperature rise). */
+static rsp_t rsp;
+static volatile uint16_t rs_on, rs_done;
+static float rs0;
+static uint16_t rs_n;
 static volatile uint16_t start_new;
 /* The song's next speed (Hz << 16), applied as a step by the fast loop. */
 static volatile int32_t song_ref;
@@ -522,6 +528,10 @@ __attribute__((interrupt)) void __vec_30(void)
             spd_on = 0;
             spd_done = 1;
         }
+        if (rs_on && state == ST_RUN && !foc.hfi && rsp_tick(&rsp, &foc)) {
+            rs_on = 0;
+            rs_done = 1;
+        }
         if (state == ST_ALIGN && ++timer >= FOC_ALIGN_TICKS)
             state = ST_RUN;
         if (slog_on && state == ST_RUN && ++slog_div >= 10) {
@@ -606,6 +616,7 @@ static void stop(void)
     static const int16_t half[3] = {16384, 16384, 16384};
     pwm_outputs(0);
     pwm_duty(half);
+    rs_on = 0;                                      /* nor an Rs probe */
     if (spd_on) {
         spd_on = 0;                                 /* a step test can't finish */
         speed_req_hz = spd.s0;
@@ -641,7 +652,10 @@ static void status(void)
     print_scaled(t_iq, (int16_t)(I_MAX_A * 100));
     printf(" | observer %d Hz, BEMF ", t_obs);
     print_scaled(t_ed, 3510);
-    printf(" V | isr %u cyc | faults %x%s", isr_cycles, faults, foc.hfi ? " | HFI" : "");
+    printf(" V | isr %u cyc | faults %x%s", isr_cycles, faults, foc.iff == 1 ? " | I/f" : foc.hfi ? " | HFI" : "");
+    if (foc.iff == 1)
+        printf(" lag %d deg, ripple %d (at entry %d), %u flips", (int16_t)((int32_t)foc.th_err * 180 / 102944),
+               foc.hf_amp, foc.if_amp0, foc.if_flips);
     if (t_udc_min != 32767) {
         printf(" | Udc min ");
         print_scaled(t_udc_min, (int16_t)(U_DCB_MAX_V * 100 * 32768.0 / 32760.0));
@@ -721,7 +735,7 @@ int main(void)
     board_init();
     DSC_REG16(SIM_PCE0) |= PCE0_GPIOF_BIT;
     printf("\npmsm-foc: Linix 45ZWN24-40 on FRDM-MC-LVPMSM, 10 kHz PWM\n");
-    printf("commands: r run, s stop, +/- speed (< > by 1 Hz), m mode, c clear fault, d demo, ? status, i identify, p params,\n"
+    printf("commands: r run, s stop, +/- or =/_ speed (< > or , . by 1 Hz), m mode, c clear fault, d demo, ? status, i identify, p params,\n"
            "          w speed step test, a adaptation on/off, u autotune again, l log 1.5 s (or the next start),\n"
            "          h saliency test, j HFI test, g cogging feedforward on/off\n");
     motor = MOTOR_LINIX_45ZWN24_40;
@@ -761,7 +775,8 @@ int main(void)
         if (sw_prev && !sw)
             ch = state == ST_STOP ? 'r' : 's';
         sw_prev = sw;
-        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == '<' || ch == '>' || ch == 'm' || ch == 'i' || ch == 'w')) {
+        if (demo_on && (ch == 'r' || ch == 's' || ch == '+' || ch == '-' || ch == '<' || ch == '>' || ch == '=' || ch == '_' ||
+                        ch == ',' || ch == '.' || ch == 'm' || ch == 'i' || ch == 'w')) {
             demo_on = 0;                                /* manual control */
             printf("demo off\n");
         }
@@ -929,6 +944,7 @@ int main(void)
             params_print_startup(&su, gains.merge_hz);
             params_print_hfimap(foc.hc, hl_n);
             params_print_cogging(foc.cf, cl_n);
+            params_print_rs(0, motor.rs, rs0, rs_n);
             printf("speed PI in use: kp %ld ki %ld zf %d b %d\n", (long)foc.g.kp_speed,
                    (long)foc.g.ki_speed, foc.g.spd_zf, foc.g.spd_b);
             /* Ke from the observer while it runs (diagnostic only). */
@@ -939,18 +955,22 @@ int main(void)
             stop();
             break;
         case '+':
+        case '=':                                   /* (no shift) */
             if (speed_req_hz < 120)
                 speed_req_hz += 5;
             break;
         case '-':
+        case '_':
             if (speed_req_hz > -120)
                 speed_req_hz -= 5;
             break;
         case '>':                                   /* 1 Hz steps */
+        case '.':
             if (speed_req_hz < 120)
                 speed_req_hz++;
             break;
         case '<':
+        case ',':
             if (speed_req_hz > -120)
                 speed_req_hz--;
             break;
@@ -982,6 +1002,31 @@ int main(void)
                 params_print_autotune(&at, tuning.os_max);
             }
             spd_done = 0;
+        }
+        if (rs_done) {
+            rs_done = 0;
+            float r = rsp_result(&rsp);
+            if (r > 0.5f * motor.rs && r < 2.0f * motor.rs) {
+                /* into the motor data (smoothed), and the gains that use
+                 * Rs, in the fast loop too (int16 writes; a pair half
+                 * updated for one tick is harmless) */
+                if (!rs0)
+                    rs0 = motor.rs;
+                motor_t mn = motor;
+                foc_gains_t gn;
+                mn.rs += 0.3f * (r - mn.rs);
+                if (!foc_gains_compute(&gn, &mn, &tuning)) {
+                    motor.rs = mn.rs;
+                    gains.r_s = gn.r_s;
+                    gains.kp_d = gn.kp_d;
+                    gains.kp_q = gn.kp_q;
+                    foc.g.r_s = gn.r_s;
+                    foc.g.kp_d = foc.cpd.kp = gn.kp_d;
+                    foc.g.kp_q = foc.cpq.kp = gn.kp_q;
+                    rs_n++;
+                }
+            }
+            params_print_rs(r, motor.rs, rs0, rs_n);
         }
         if (slog_done) {
             slog_done = 0;
@@ -1141,6 +1186,18 @@ int main(void)
                 tune_probe(&spd, base, 120);
                 spd_auto = 1;
                 spd_on = 1;
+                steady = 0;
+            }
+            /* Rs probe: every 60 s at a steady 40-100 Hz (back-EMF, not
+             * while another test runs). */
+            static uint16_t rs_wait;
+            if (rs_wait < 300)
+                rs_wait++;
+            if (adapt && rs_wait >= 300 && steady >= 4 && !spd_on && !spd_done && !rs_on && !rs_done &&
+                !slog_on && !song_on && !foc.hfi && mag >= 40 && mag <= 100 && (!demo_on || demo_left >= 5)) {
+                rsp_start(&rsp, IDENT_I1, IDENT_I2);
+                rs_on = 1;
+                rs_wait = 0;
                 steady = 0;
             }
             if (demo_on) {

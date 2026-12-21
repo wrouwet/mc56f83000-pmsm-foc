@@ -80,6 +80,15 @@ typedef struct {
     uint16_t h_learn;
     volatile uint16_t h_req;
     uint16_t hf_mix;                    /* leaving HFI: 0 .. 256, the back-EMF's share */
+    /* I/f at very low speed: iff 1 on (the current i_if on the d axis of
+     * the open-loop angle th_ol, f_ol = spd_ref; HFI, injected on that
+     * axis, measures the rotor's lag behind it), 2 leaving (50 ms);
+     * if_t the 50 ms ramp in and out, if_iq0 the q current when it
+     * started, if_d0 the d current left when it ended. */
+    uint16_t iff, if_t;
+    int16_t if_amp0;                    /* HFI's ripple when I/f started (no d current) */
+    uint16_t if_flips;                  /* I/f polarity corrections (diagnostic) */
+    int16_t if_iq0, if_d0;
     /* Cogging: cf, the q current for cos / sin 6 and 12 theta (Q15 of
      * FOC_I_SCALE), added to the speed loop's output (fading out by
      * 10 Hz); learned by the main loop from ca, the speed PI's output

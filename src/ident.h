@@ -24,6 +24,28 @@ typedef struct {
     float tau;                      /* s */
 } ident_result_t;
 
+/* Rs while running (rsp_*): at a steady speed on the back-EMF, the d
+ * current to i1, then i2 (same sign: the inverter's dead-time voltage
+ * cancels, as at standstill), RSP_T ticks each, ud and id averaged over
+ * the last RSP_AVG of each; Rs = (ud2 - ud1) / (id2 - id1). The q
+ * current and speed stay (a d current makes no torque but the little
+ * reluctance torque), so does -w Lq iq in ud. */
+#define RSP_T           1500        /* 150 ms per level */
+#define RSP_AVG         500
+
+typedef struct {
+    uint16_t tick;
+    int16_t i1_ref, i2_ref;
+    int32_t su, si;
+    int16_t u1, i1, u2, i2;
+} rsp_t;
+
+void rsp_start(rsp_t *s, int16_t i1_ref, int16_t i2_ref);
+/* Fast loop after foc_update (sets id_ref for the next sample): 1 when done. */
+int rsp_tick(rsp_t *s, foc_t *f);
+/* Main loop: ohm, or 0 if the currents weren't apart. */
+float rsp_result(const rsp_t *s);
+
 void ident_start(ident_t *s, int16_t i1_ref, int16_t i2_ref);
 /* In the fast loop after foc_update, in state ST_IDENT: 0 while running,
  * 1 when the measurements are done, -1 if they can't be used. Integer

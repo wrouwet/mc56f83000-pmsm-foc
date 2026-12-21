@@ -251,6 +251,26 @@ void params_print_cogging(const int16_t cf[4], uint32_t n)
     printf(" | %lu samples\n", (unsigned long)n);
 }
 
+void params_print_rs(float probe, float rs, float rs0, uint16_t n)
+{
+    printf("Rs ");
+    print_f(rs, 3);
+    printf(" ohm");
+    if (probe > 0) {
+        printf(" (probe ");
+        print_f(probe, 3);
+        printf(")");
+    }
+    if (rs0 > 0) {
+        printf(", ");
+        print_f((rs / rs0 - 1) * 100, 1);
+        printf(" %% since commissioning, ");
+        print_f((rs / rs0 - 1) / 0.00393f, 1);
+        printf(" K warmer");
+    }
+    printf(" | %u probes used\n", n);
+}
+
 void params_spd_report(const spdtest_t *s, const motor_t *m)
 {
     inertia_result_t r;

@@ -31,6 +31,9 @@ const tuning_t TUNING_DEFAULT = {
     .f_speed_hz = 10, .ki_ratio = 1, .sp_weight = 1, .os_max = 10,
     /* 2 V at 5 kHz: 0.33 A p-p of ripple at 0.8 mH (saliency test) */
     .u_hfi = 2.0f, .hfi_hz = 20, .i_pol = 1.0f,
+    /* I/f up to 1 Hz el (30 rpm), 1 A: the rotor follows the current like a
+     * stepper; the demo's 2 Hz crawl stays closed loop (cogging learning) */
+    .if_hz = 1, .i_if = 1.0f,
 };
 
 int16_t speed_zf(int32_t kp, int32_t ki)
@@ -118,5 +121,8 @@ const char *foc_gains_compute(foc_gains_t *g, const motor_t *m, const tuning_t *
     g->hf_on_hz = g->hf_k && t->hfi_hz > 0 ? q(0.75f * t->hfi_hz, "hf_on_hz") : 0;
     g->hf_off_hz = g->hf_k && t->hfi_hz > 0 ? q(1.25f * t->hfi_hz, "hf_off_hz") : 0;
     g->i_pol = q(t->i_pol * i_q15, "i_pol");
+    g->if_on = g->hf_on_hz && t->if_hz > 0 ? (int32_t)(t->if_hz * 65536 + 0.5f) : 0;
+    g->if_off = g->if_on ? (int32_t)(1.5f * t->if_hz * 65536 + 0.5f) : 0;
+    g->i_if = q(t->i_if * i_q15, "i_if");
     return err;
 }
