@@ -377,14 +377,14 @@ delta id, smoothed into the motor data and the observer's and the current
 loops' gains while running. `p` shows the change since commissioning as a
 temperature rise (copper, 0.393 %/K).
 
-**Known limitation: torque ripple under load at 2-15 Hz.** On HFI the
-speed estimate spreads about +-5.5 Hz (sd) at 5 Hz el, loaded or not; the
-speed loop turns it into 110-180 mA of q current noise (about +-13 mNm),
-which a hand holding the shaft feels as jitter (at a 0.35-0.5 A load).
-Softer speed gains didn't change it (the 20-30 Hz part stayed). Next
-would be a slower angle tracker at HFI speeds (35 instead of 70 Hz) with
-the speed loop scheduled down with it. I/f (below 1.5 Hz) and the
-back-EMF range don't have it.
+**Torque ripple under load at 2-15 Hz.** On HFI the speed estimate
+spreads about +-5.5 Hz (sd) at 5 Hz el, and the speed loop turned it
+into q current noise a hand holding the shaft felt as jitter. On HFI the
+tracking observer and the speed loop now run at half their bandwidth
+(kp / 2, ki / 4 each). The current noise at 15-100 Hz (without the
+cogging feedforward's 6 f and 12 f): unloaded 82 -> 44 mA rms at 5 Hz,
+69 -> 34 at 10 Hz, 75 -> 61 at 2 Hz; held by hand (0.4-0.5 A of load)
+81-103 -> 78-80 mA rms, and it feels smooth.
 
 **The song.** After the 80 Hz segment the demo plays Ode to Joy: every note
 is a step of the speed reference (no ramp, with fractional Hz so the notes

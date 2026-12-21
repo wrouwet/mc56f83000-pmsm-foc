@@ -215,12 +215,21 @@ static void track(foc_t *f, int16_t err)
     } else if (f->kind == FOC_OPENLOOP) {
         f->w_integ = f->f_ol * 41;
     }
-    f->w_integ += (int32_t)f->g.ki_t * err;
+    /* On HFI while running, half the bandwidth (kp / 2, ki / 4): its
+     * error is noisier than the back-EMF's, and the speed loop turned the
+     * estimate's +-5.5 Hz into torque ripple a hand holding the shaft felt
+     * (the speed loop is scheduled down with it). */
+    int16_t kp = f->g.kp_t, ki = f->g.ki_t;
+    if (f->hfi && f->sensorless) {
+        kp >>= 1;
+        ki >>= 2;
+    }
+    f->w_integ += (int32_t)ki * err;
     if (f->w_integ > (32000L << 15))
         f->w_integ = 32000L << 15;
     if (f->w_integ < -(32000L << 15))
         f->w_integ = -(32000L << 15);
-    f->w_est = sat16((((int32_t)f->g.kp_t * err) >> 15) + (f->w_integ >> 15));
+    f->w_est = sat16((((int32_t)kp * err) >> 15) + (f->w_integ >> 15));
     f->th_est += (uint32_t)((int32_t)f->w_est * TH_PER_W);
     f->w_filt = (int16_t)(f->w_filt + ((f->w_est - f->w_filt) >> 5));
 }
@@ -653,14 +662,21 @@ void foc_update(foc_t *f)
                 /* Conditional integration: no integrating further into a
                  * limit (the braking limit is low), so the integral
                  * doesn't wind up and overshoot afterwards. */
-                int32_t iq = ((f->g.kp_speed * e) >> 4) + (f->pis.integ >> 12);
+                /* On HFI, half the bandwidth (kp / 2, ki / 4): the
+                 * tracking observer is slower there. */
+                int32_t kps = f->g.kp_speed, kis = f->g.ki_speed;
+                if (f->hfi) {
+                    kps >>= 1;
+                    kis >>= 2;
+                }
+                int32_t iq = ((kps * e) >> 4) + (f->pis.integ >> 12);
                 if (!((iq >= hi && ei > 0) || (iq <= lo && ei < 0))) {
-                    f->pis.integ += f->g.ki_speed * ei;
+                    f->pis.integ += kis * ei;
                     if (f->pis.integ > (hi << 12))
                         f->pis.integ = hi << 12;
                     if (f->pis.integ < (lo << 12))
                         f->pis.integ = lo << 12;
-                    iq = ((f->g.kp_speed * e) >> 4) + (f->pis.integ >> 12);
+                    iq = ((kps * e) >> 4) + (f->pis.integ >> 12);
                 }
                 /* Cogging: learning from the PI's output at a crawl, and
                  * the feedforward by angle (cos / sin 6 and 12 theta). */
