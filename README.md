@@ -70,7 +70,7 @@ The console prints a status line five times a second while the motor runs:
 | `u` | autotune the speed loop again, from the values in use |
 | `h` | saliency test (stops the motor first): rotor aligned (90 degrees further each run), then +-2 V at 5 kHz along 36 angles; L(theta), Ld, Lq and the rotor's d axis; about 1 s |
 | `g` | cogging feedforward off / on (kept while off) |
-| `<` / `>` | speed request by 1 Hz (also `,` / `.`; `=` / `_` work as `+` / `-`: no shift key) |
+| `<` / `>` | speed request by 1 Hz, by 0.1 Hz below 2 Hz (also `,` / `.`; `=` / `_` work as `+` / `-`: no shift key) |
 | `j` | HFI test (stopped): rotor aligned at 90 degrees, the HFI estimate started 60/-60/30/-30/85 degrees off (0.3 s each), then the polarity test from 0 and from 180 degrees |
 | `l` | log 1.5 s while running, or the next start (stopped; then `r`): speed estimate and iq reference at 1 kHz for 1.5 s from the end of the alignment |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
@@ -358,6 +358,17 @@ friction can hold and HFI can't tell from d, it would shrink, and the
 angle is turned by 180 degrees (a start whose polarity was wrong ended
 with the speed loop pushing backwards). The demo crawls at +-1 Hz on it.
 
+**Learned parameters in flash** (`src/store.c`, `src/pmem.asm`). The
+motor data, Rs at commissioning, the inertia model, the autotuner's
+result and the cogging and HFI maps go into the last P flash sector (with
+a check sum), while stopped, when something new has been learned and at
+most every 30 min after that (flash wear); the erase and program run from
+program RAM with the interrupts off (about 20 ms). The sector survives
+reflashing (dsc-probe erases only what an image covers). After a reset the
+first identification decides: Rs and Ld within 25 % of the stored ones is
+the same motor, and the rest is restored (the speed gains right from the
+first start); else it learns from scratch.
+
 **Rs while running** (`src/ident.c` rsp_*). Every 60 s at a steady 40-100 Hz
 on the back-EMF, the d current goes to 0.5 A, then 1.0 A, 150 ms each (the
 same sign: the inverter's dead-time voltage cancels, as at standstill; a d
@@ -365,6 +376,15 @@ current makes no torque, the speed doesn't notice); Rs = delta ud /
 delta id, smoothed into the motor data and the observer's and the current
 loops' gains while running. `p` shows the change since commissioning as a
 temperature rise (copper, 0.393 %/K).
+
+**Known limitation: torque ripple under load at 2-15 Hz.** On HFI the
+speed estimate spreads about +-5.5 Hz (sd) at 5 Hz el, loaded or not; the
+speed loop turns it into 110-180 mA of q current noise (about +-13 mNm),
+which a hand holding the shaft feels as jitter (at a 0.35-0.5 A load).
+Softer speed gains didn't change it (the 20-30 Hz part stayed). Next
+would be a slower angle tracker at HFI speeds (35 instead of 70 Hz) with
+the speed loop scheduled down with it. I/f (below 1.5 Hz) and the
+back-EMF range don't have it.
 
 **The song.** After the 80 Hz segment the demo plays Ode to Joy: every note
 is a step of the speed reference (no ramp, with fractional Hz so the notes

@@ -19,7 +19,6 @@
 #define JL_EXCITE       250.0f      /* Hz/s: above, excitation for the inertia */
 #define JL_LAMBDA       0.998f      /* forgetting at full excitation (0.5 s memory) */
 #define JL_DF_FULL      500.0f      /* Hz/s: full excitation; less forgets less */
-#define JL_MIN_EXCITED  200         /* excited samples before the gains follow */
 #define JL_A_MIN        0.02f       /* plausible a, A per kHz/s (J about 0.3 .. 30 */
 #define JL_A_MAX        2.0f        /* x 10^-6 kg m^2 for this motor's Kt) */
 

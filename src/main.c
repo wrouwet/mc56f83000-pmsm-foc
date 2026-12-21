@@ -34,6 +34,7 @@
 #include "autotune.h"
 #include "startup.h"
 #include "saliency.h"
+#include "store.h"
 
 /* Demo profile: electrical Hz (0 = stopped, SONG: the song below at the
  * direction it runs in) and duration in 0.2 s ticks (the song: its own). */
@@ -116,6 +117,10 @@ static uint32_t cl_n;                       /* cogging feedforward: samples lear
 /* Rs while running (ident.h rsp_*): every 60 s at a steady 40-100 Hz on
  * the back-EMF; rs0: the value at commissioning (temperature rise). */
 static rsp_t rsp;
+/* Learned parameters in flash (store.h): st as loaded at boot (st_ok), the
+ * learned-so-far mask saved last (st_mask) and when (st_age, 0.2 s). */
+static store_t st;
+static uint16_t st_ok, st_mask, st_age;
 static volatile uint16_t rs_on, rs_done;
 static float rs0;
 static uint16_t rs_n;
@@ -146,6 +151,7 @@ static volatile uint16_t state = ST_STOP;
 static volatile uint16_t mode = MODE_FOC_SENSORLESS;
 static volatile uint16_t faults;
 static volatile int16_t speed_req_hz = 30;  /* electrical Hz, set from the UART */
+static volatile uint16_t req_frac;          /* its fraction, 1/65536 Hz (the song, 0.1 Hz steps) */
 static volatile uint16_t run_req;
 static volatile uint32_t isr_count;
 static volatile uint16_t isr_cycles, isr_cycles_max;
@@ -517,10 +523,11 @@ __attribute__((interrupt)) void __vec_30(void)
         if (song_new) {
             song_new = 0;
             speed_req_hz = (int16_t)(song_ref >> 16);
-            foc.speed_req_frac = (uint16_t)song_ref;
+            req_frac = (uint16_t)song_ref;
             foc.spd_ref = song_ref;                 /* a step: no reference ramp */
         }
         foc.speed_req_hz = speed_req_hz;
+        foc.speed_req_frac = req_frac;
         foc.udc = udc;
         foc_update(&foc);
         jl_push(&jl, &foc, (uint16_t)isr_count);
@@ -620,6 +627,7 @@ static void stop(void)
     if (spd_on) {
         spd_on = 0;                                 /* a step test can't finish */
         speed_req_hz = spd.s0;
+        req_frac = 0;
         foc.iq_dist = 0;
     }
     if (state != ST_FAULT)
@@ -642,7 +650,14 @@ static void status(void)
     static const char *const sname[] = {"STOP", "CALIB", "FAULT", "ALIGN", "RUN", "BENCH", "IDENT"};
     printf("%s %s | Udc ", sname[state], mode_name[mode]);
     print_scaled(t_udc, (int16_t)(U_DCB_MAX_V * 100 * 32768.0 / 32760.0));
-    printf(" V | req %d Hz el | est %d Hz el | Ipk ", speed_req_hz, t_speed);
+    if (req_frac) {                                 /* tenths below 2 Hz */
+        int32_t t = ((((int32_t)speed_req_hz << 16) + req_frac) * 10 + 32768) >> 16;
+        int32_t a = t < 0 ? -t : t;
+        printf(" V | req %s%ld.%ld Hz el", t < 0 ? "-" : "", (long)(a / 10), (long)(a % 10));
+    } else {
+        printf(" V | req %d Hz el", speed_req_hz);
+    }
+    printf(" | est %d Hz el | Ipk ", t_speed);
     print_scaled(t_ipk, (int16_t)(I_MAX_A * 100));
     printf(" A | ia ");
     print_scaled(t_ia, (int16_t)(I_MAX_A * 100));
@@ -751,6 +766,9 @@ int main(void)
         for (;;)
             ;
     }
+    st_ok = (uint16_t)store_load(&st);
+    printf(st_ok ? "flash: learned parameters stored (used if the first identification matches)\n"
+                 : "flash: no learned parameters stored\n");
     printf(DEMO_AUTOSTART ? "demo mode: on (sensorless speed FOC, speed profile forever)\n"
                           : "demo mode: off at boot (d starts it); t tests the inverter legs\n");
     pwm_init();
@@ -956,24 +974,38 @@ int main(void)
             break;
         case '+':
         case '=':                                   /* (no shift) */
+            req_frac = 0;
             if (speed_req_hz < 120)
                 speed_req_hz += 5;
             break;
         case '-':
         case '_':
+            req_frac = 0;
             if (speed_req_hz > -120)
                 speed_req_hz -= 5;
             break;
-        case '>':                                   /* 1 Hz steps */
+        case '>':                                   /* 1 Hz steps, 0.1 Hz below 2 Hz */
         case '.':
-            if (speed_req_hz < 120)
-                speed_req_hz++;
-            break;
         case '<':
-        case ',':
-            if (speed_req_hz > -120)
-                speed_req_hz--;
+        case ',': {
+            int32_t v = ((int32_t)speed_req_hz << 16) + req_frac;
+            int up = ch == '>' || ch == '.';
+            int32_t a = v < 0 ? -v : v;
+            if (a < (2L << 16) || (a == (2L << 16) && (up ? v < 0 : v > 0))) {
+                /* in exact tenths (ten steps of 6554 drift off a whole Hz) */
+                int32_t t = (v * 10 + (v < 0 ? -32768 : 32768)) / 65536 + (up ? 1 : -1);
+                v = (t * 65536 + (t < 0 ? -5 : 5)) / 10;
+            } else {
+                v = (((v + 32768) >> 16) + (up ? 1 : -1)) << 16;
+            }
+            if (v > (120L << 16))
+                v = 120L << 16;
+            if (v < -(120L << 16))
+                v = -(120L << 16);
+            speed_req_hz = (int16_t)(v >> 16);
+            req_frac = (uint16_t)v;
             break;
+        }
         case 'm':
             if (state == ST_STOP)
                 mode = (uint16_t)((mode + 1) % N_MODES);
@@ -1059,6 +1091,39 @@ int main(void)
             int16_t d = ident_done;
             ident_done = 0;
             params_ident_report(&ident, d, &motor, &tuning, &gains);
+            if (d == 1 && st_ok && ident_auto) {
+                if (store_matches(&st, &motor)) {
+                    /* the same motor: what was learned, back (Rs, Ld as
+                     * just measured) */
+                    motor_t mn = motor;
+                    foc_gains_t gn;
+                    mn.lq = mn.ld * (st.motor.lq / st.motor.ld);
+                    mn.ke = st.motor.ke;
+                    if (!foc_gains_compute(&gn, &mn, &tuning)) {
+                        motor = mn;
+                        gains = gn;
+                    }
+                    rs0 = st.rs0;
+                    for (uint16_t k = 0; k < 3; k++)
+                        jl.theta[k] = st.j_theta[k];
+                    jl.a_used = st.j_a;
+                    jl.excited = JL_MIN_EXCITED;
+                    tune_init(&at, st.at_r, st.at_b);
+                    if (st.at_done)
+                        at.state = AT_DONE;
+                    else
+                        tune_start(&at);
+                    for (uint16_t k = 0; k < 4; k++) {
+                        foc.cf[k] = st.cf[k];
+                        foc.hc[k] = st.hc[k];
+                    }
+                    st_mask = 15;                   /* nothing new to save yet */
+                    printf("flash: the same motor; learned parameters restored\n");
+                } else {
+                    printf("flash: a different motor (Rs / Ld); learning from scratch\n");
+                }
+                st_ok = 0;
+            }
             if (d != -2)
                 commissioned = 1;                   /* unusable: stays on the defaults */
             if (ident_auto) {
@@ -1188,6 +1253,33 @@ int main(void)
                 spd_on = 1;
                 steady = 0;
             }
+            /* Learned parameters to flash: while stopped, when something
+             * new has been learned (inertia, autotune, cogging, HFI map),
+             * or every 30 min if anything (flash wear). */
+            if (st_age < 0xFFFF)
+                st_age++;
+            uint16_t mask = (jl.a_used ? 1 : 0) | (at.state == AT_DONE ? 2 : 0) | (cl_n >= 20000 ? 4 : 0) |
+                            (hl_n >= 100000 ? 8 : 0);
+            if (state == ST_STOP && !faults && !ident_req && !run_req && mask &&
+                ((mask & ~st_mask) || st_age >= 9000)) {
+                store_t s;
+                s.motor = motor;
+                s.rs0 = rs0 ? rs0 : motor.rs;
+                for (uint16_t k = 0; k < 3; k++)
+                    s.j_theta[k] = jl.theta[k];
+                s.j_a = jl.a_used;
+                s.at_r = at.state == AT_DONE ? at.cr : at.r;
+                s.at_b = at.state == AT_DONE ? at.cb : at.b;
+                s.at_done = at.state == AT_DONE;
+                for (uint16_t k = 0; k < 4; k++) {
+                    s.cf[k] = foc.cf[k];
+                    s.hc[k] = foc.hc[k];
+                }
+                const char *se = store_save(&s);
+                printf("flash: learned parameters %s%s\n", se ? "not saved: " : "saved", se ? se : "");
+                st_mask |= mask;
+                st_age = 0;
+            }
             /* Rs probe: every 60 s at a steady 40-100 Hz (back-EMF, not
              * while another test runs). */
             static uint16_t rs_wait;
@@ -1230,6 +1322,7 @@ int main(void)
                         if ((hz < 0) != (prev < 0) && state != ST_STOP)
                             stop();                     /* reverse only from standstill */
                         speed_req_hz = hz;
+                        req_frac = 0;
                         if (state == ST_STOP) {
                             mode = MODE_FOC_SENSORLESS;
                             request_run();

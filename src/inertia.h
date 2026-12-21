@@ -17,6 +17,7 @@
  * accelerations only (jl_process). a = 2 pi J / (pp Kt) the
  * current per acceleration. From a it sets the speed PI (jl_gains). */
 #define JL_RING         64          /* 64 ms: the main loop's longest print */
+#define JL_MIN_EXCITED  200         /* excited samples before the gains follow */
 
 typedef struct {
     /* written by the fast loop */
