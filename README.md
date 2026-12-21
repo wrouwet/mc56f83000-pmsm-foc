@@ -68,6 +68,7 @@ The console prints a status line five times a second while the motor runs:
 | `w` | speed step test (running sensorless at a steady 40-80 Hz): +40 Hz and back without the reference ramp, logged at 1 kHz, with an inertia estimate from the steps; `tools/speed_report.py uart.log` gives overshoot, settling time and IAE |
 | `a` | live inertia adaptation and autotuning of the speed loop on (default) / off |
 | `u` | autotune the speed loop again, from the values in use |
+| `h` | saliency test (stops the motor first): rotor aligned (90 degrees further each run), then +-2 V at 5 kHz along 36 angles; L(theta), Ld, Lq and the rotor's d axis; about 1 s |
 | `l` | log the next start (stopped; then `r`): speed estimate and iq reference at 1 kHz for 1.5 s from the end of the alignment |
 | `b` | current-loop benchmark (stopped): rotor aligned, d-axis current frequency sweep and step, about 4 s; `tools/bench_report.py uart.log` turns the output into the metrics below |
 
@@ -111,7 +112,8 @@ start-up and in every non-running state.
 - Start-up: current offsets measured with the outputs off; rotor aligned
   on the d axis (0.3 s); open-loop current-controlled ramp (1.2 A until
   the load is known, see below) to 45 Hz electrical with the tracking
-  observer's speed preloaded; once the back-EMF is on the observer's delta
+  observer's speed preloaded (the switch-over speed: 2.5 V of back-EMF at
+  the measured Ke, `e_merge`, about 27 Hz here); once the back-EMF is on the observer's delta
   axis and its angle error stays below 0.25 rad, control blends to the
   observer's angle over 0.2 s and the speed PI loop (1 kHz) takes over,
   its integral starting from the start current's part on the observer's q
@@ -231,6 +233,29 @@ average settled in 200 ms).
 The inertia from the step test's integral method and from the live
 estimate agree (2.48 and 2.49 x 10^-6 kg m^2 with the measured Ke of
 14.4 mV s/rad).
+
+**Low speed.** On the observer's speed loop the motor runs down to 20 Hz
+el (600 rpm) for minutes (a 4.7 min soak without a fault); at 15 Hz the
+estimate lost the angle after 136 s. The back-EMF (14.4 mV s/rad) falls
+with speed while the inverter's dead-time voltage (0.13 V, from the Rs
+test), the Rs error and the current-sensing noise don't.
+
+**Saliency** (command `h`, `src/saliency.c`). With the rotor held, a +-2 V
+square wave at half the PWM rate along 36 angles gives L(theta) from the
+current's change per period, U Ts / delta i; a fit of L0 + A cos(2 theta -
+phi) gives Ld, Lq and the rotor's d axis (modulo 180 degrees):
+
+| rotor d axis | Ld | Lq | Lq/Ld |
+|---|---|---|---|
+| -34 deg (aligned at 0, three runs) | 0.764 mH | 0.972-0.974 mH | 1.272-1.275 |
+| 90.6 / 271.1 deg (aligned at 90 / 270) | 0.759 / 0.743 mH | 0.958 / 0.955 mH | 1.263 / 1.285 |
+| 28 / 29 deg (aligned at 180 / 0) | 0.788 / 0.772 mH | 0.940 / 0.939 mH | 1.194 / 1.217 |
+
+Aligned at 90 and 270 degrees the rotor stays and the test finds it within
+1 degree; aligned at 0 or 180 it settles about 30 degrees away (cogging)
+once the current is off, and the test sees that. The saliency, 1.19-1.29
+depending on the position (the datasheet's 1.27), is enough for
+high-frequency injection at standstill.
 
 **The song.** After the 80 Hz segment the demo plays Ode to Joy: every note
 is a step of the speed reference (no ramp, with fractional Hz so the notes

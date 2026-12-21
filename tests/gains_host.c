@@ -58,7 +58,7 @@ int main(void)
     cmp("iq_regen", g.iq_regen, AMPS(0.3));
     cmp("kp_speed", g.kp_speed, (int32_t)(0.01 / FOC_I_SCALE * 32768));
     cmp("ki_speed", g.ki_speed, (int32_t)(0.0005 / FOC_I_SCALE * 32768 * 256));
-    cmp("merge_hz", g.merge_hz, 40);
+    cmp("merge_hz", g.merge_hz, 26);    /* 2.5 V at the datasheet's Ke (was a fixed 40) */
     printf(bad ? "FAIL\n" : "ok\n");
     return bad;
 }

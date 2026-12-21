@@ -18,7 +18,8 @@ typedef struct {
     float f_observer_hz;        /* back-EMF observer PIs */
     float f_track_hz;           /* tracking observer (angle to speed) */
     float i_align, i_start;     /* A */
-    float merge_hz;             /* handover to the observer, electrical Hz */
+    float e_merge;              /* V (phase peak): the back-EMF at the handover
+                                 * to the observer, merge_hz = e_merge / (2 pi Ke) */
     float iq_max, iq_regen;     /* A, motoring / braking limits */
     float kp_speed;             /* A per electrical Hz */
     float ki_speed;             /* A per electrical Hz per ms */
@@ -50,6 +51,12 @@ typedef struct {
 /* Fills g from m and t. Returns 0, or a message naming the first value
  * that is out of range (g is then not to be used). */
 const char *foc_gains_compute(foc_gains_t *g, const motor_t *m, const tuning_t *t);
+
+/* The switch-over speed (electrical Hz) for the back-EMF e_merge, within
+ * MERGE_MIN_HZ .. MERGE_MAX_HZ. */
+#define MERGE_MIN_HZ    15.0f
+#define MERGE_MAX_HZ    60.0f
+float merge_hz(const motor_t *m, const tuning_t *t);
 
 /* The speed reference prefilter coefficient (Q15, per 1 ms tick) for the
  * speed PI kp, ki: a low-pass at the PI's zero, ki / kp. */

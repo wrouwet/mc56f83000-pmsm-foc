@@ -20,9 +20,10 @@ typedef struct {
 } startup_t;
 
 void st_init(startup_t *s, const tuning_t *t);
-/* While stopped: the start current from the live model, into g (i_start,
- * i_align). */
-void st_update(startup_t *s, const jlive_t *j, const tuning_t *t, foc_gains_t *g);
+/* While stopped: the switch-over speed from Ke (merge_hz) and the start
+ * current from the live model, into g (merge_hz, i_start, i_align). */
+void st_update(startup_t *s, const jlive_t *j, const motor_t *m, const tuning_t *t,
+               foc_gains_t *g);
 /* After a start: 1 it ran, 0 it failed. */
 void st_result(startup_t *s, int ok, const tuning_t *t);
 #endif

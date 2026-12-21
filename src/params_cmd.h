@@ -8,6 +8,7 @@
 #include "inertia.h"
 #include "autotune.h"
 #include "startup.h"
+#include "saliency.h"
 
 void params_print(const motor_t *m, const foc_gains_t *g);
 /* Ke from the observer's back-EMF (Q15 of FOC_U_SCALE) at hz electrical. */
@@ -25,4 +26,7 @@ void params_print_jlive(const jlive_t *j, const motor_t *m, int adapt);
 void params_print_autotune(const autotune_t *a, float os_max);
 /* The start-up parameters in use (merge_hz: the switch-over speed). */
 void params_print_startup(const startup_t *s, int16_t merge_hz);
+/* After the saliency test (done: 1 measured, -2 fault): the raw sums and
+ * L(theta), Ld, Lq. */
+void params_sal_report(const sal_t *s, int16_t done);
 #endif

@@ -149,6 +149,48 @@ void params_print_startup(const startup_t *s, int16_t merge_hz)
     printf(" A) | switch-over %d Hz | %u starts, %u failed\n", merge_hz, s->starts, s->fails);
 }
 
+void params_sal_report(const sal_t *s, int16_t done)
+{
+    sal_result_t r;
+    if (done == -2) {
+        printf("saliency: fault\n");
+        return;
+    }
+    printf("SAL %d %d %d %d", s->u, SAL_NANG, SAL_N, SAL_SKIP);
+    for (uint16_t k = 0; k < SAL_NANG; k++)
+        printf(" %ld %ld", (long)s->sd[k], (long)s->sq[k]);
+    printf("\n");
+    const char *e = sal_result(s, &r);
+    if (e) {
+        printf("saliency: %s\n", e);
+        return;
+    }
+    printf("saliency L(theta) mH:");
+    for (uint16_t k = 0; k < SAL_NANG; k++) {
+        printf(" ");
+        print_f(r.l[k] * 1000, 3);
+    }
+    printf("\nsaliency: L0 ");
+    print_f(r.l0 * 1000, 3);
+    printf(" mH, cos/sin theta ");
+    print_f(r.c1 * 1e6f, 1);
+    printf(" ");
+    print_f(r.s1 * 1e6f, 1);
+    printf(" uH, cos/sin 2 theta ");
+    print_f(r.c2 * 1e6f, 1);
+    printf(" ");
+    print_f(r.s2 * 1e6f, 1);
+    printf(" uH | Ld ");
+    print_f(r.ld * 1000, 3);
+    printf(" mH, Lq ");
+    print_f(r.lq * 1000, 3);
+    printf(" mH, Lq/Ld ");
+    print_f(r.lq / r.ld, 3);
+    printf(" | rotor d axis at ");
+    print_f(r.theta_d, 1);
+    printf(" deg el (or 180 more)\n");
+}
+
 void params_spd_report(const spdtest_t *s, const motor_t *m)
 {
     inertia_result_t r;

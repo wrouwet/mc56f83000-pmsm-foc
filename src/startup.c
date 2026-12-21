@@ -15,8 +15,10 @@ void st_init(startup_t *s, const tuning_t *t)
     s->starts = s->fails = 0;
 }
 
-void st_update(startup_t *s, const jlive_t *j, const tuning_t *t, foc_gains_t *g)
+void st_update(startup_t *s, const jlive_t *j, const motor_t *m, const tuning_t *t,
+               foc_gains_t *g)
 {
+    g->merge_hz = (int16_t)(merge_hz(m, t) + 0.5f);
     /* The load where the observer takes over, while the ramp accelerates. */
     s->load = jl_load(j, (float)(g->merge_hz + 5), (float)FOC_RAMP_HZ_PER_S);
     float i = t->i_start;

@@ -33,6 +33,7 @@
 #include "inertia.h"
 #include "autotune.h"
 #include "startup.h"
+#include "saliency.h"
 
 /* Demo profile: electrical Hz (0 = stopped, SONG: the song below at the
  * direction it runs in) and duration in 0.2 s ticks (the song: its own). */
@@ -79,8 +80,14 @@ static foc_gains_t gains;
 /* Identification (command i): the two d currents of the Rs test. */
 #define IDENT_I1        AMPS(0.5)
 #define IDENT_I2        AMPS(1.0)
+#define SAL_U           ((int16_t)(2.0 / FOC_U_SCALE * 32768 + 0.5))     /* saliency test: 2 V */
 static ident_t ident;
 static volatile uint16_t ident_req;
+/* Saliency test (command h): runs in ST_IDENT like ident, sal_mode set. */
+static sal_t sal;
+static volatile uint16_t sal_mode;
+static volatile int16_t sal_done;          /* 1 measured, -2 fault */
+static uint16_t sal_al;                     /* alignment angle: +90 degrees per run */
 static volatile int16_t ident_done;         /* 1 measured, -1 unusable, -2 fault */
 /* Commissioning: the first start after reset identifies Rs and Ld first
  * (ident_auto: then starts as asked); Ke follows from the observer while
@@ -277,8 +284,12 @@ static void protection_init(void)
 static void fault(uint16_t f)
 {
     pwm_outputs(0);
-    if (state == ST_IDENT)
-        ident_done = -2;
+    if (state == ST_IDENT) {
+        if (sal_mode)
+            sal_done = -2;
+        else
+            ident_done = -2;
+    }
     faults |= f;
     state = ST_FAULT;
 }
@@ -472,7 +483,10 @@ __attribute__((interrupt)) void __vec_30(void)
             pwm_outputs(1);
         } else if (calib_n == 256 && ident_req) {
             foc_init(&foc, FOC_BENCH, &gains);
-            ident_start(&ident, IDENT_I1, IDENT_I2);
+            if (sal_mode)
+                sal_start(&sal, IDENT_I1, SAL_U, sal_al);
+            else
+                ident_start(&ident, IDENT_I1, IDENT_I2);
             ident_req = 0;
             state = ST_IDENT;
             pwm_outputs(1);
@@ -530,13 +544,16 @@ __attribute__((interrupt)) void __vec_30(void)
     case ST_IDENT: {
         foc.udc = udc;
         foc_update(&foc);
-        int r = ident_step(&ident, &foc);
+        int r = sal_mode ? sal_step(&sal, &foc) : ident_step(&ident, &foc);
         if (r) {
             static const int16_t half[3] = {16384, 16384, 16384};
             pwm_outputs(0);
             pwm_duty(half);
             state = ST_STOP;
-            ident_done = (int16_t)r;
+            if (sal_mode)
+                sal_done = (int16_t)r;
+            else
+                ident_done = (int16_t)r;
         }
         break;
     }
@@ -670,8 +687,12 @@ static int song_tick(int run)
         return 0;
     if (!run) {
         song_on = 0;
-        song_ref = (int32_t)speed_req_hz << 16;
-        song_new = 1;
+        if (state == ST_RUN) {
+            song_ref = (int32_t)speed_req_hz << 16;
+            song_new = 1;
+        } else {
+            song_new = 0;                           /* not for the next start */
+        }
         return 0;
     }
     if ((int32_t)(cycles() - song_next) < 0)
@@ -813,6 +834,19 @@ int main(void)
                 printf("ident: stop first and clear faults (s, c)\n");
             }
             break;
+        case 'h':
+            if (state == ST_RUN || state == ST_ALIGN)
+                stop();
+            if (state == ST_STOP && !faults && !bench_req && !ident_req) {
+                printf("saliency: rotor aligned, then +-2 V at 5 kHz along 36 angles (about 1 s)\n");
+                sal_done = 0;
+                sal_mode = 1;
+                ident_req = 1;
+                run_req = 1;
+            } else {
+                printf("saliency: stop first and clear faults (s, c)\n");
+            }
+            break;
         case 'a':
             adapt = !adapt;
             if (!adapt) {
@@ -907,6 +941,13 @@ int main(void)
                 printf(" %d", spd.iq[k]);
             printf("\nSPD END\n");
         }
+        if (sal_done) {
+            printf("saliency: aligned at %u deg\n", sal.al_ang * 10);
+            params_sal_report(&sal, sal_done);
+            sal_al = (uint16_t)((sal_al + 9) % SAL_NANG);
+            sal_done = 0;
+            sal_mode = 0;
+        }
         if (ident_done) {
             int16_t d = ident_done;
             ident_done = 0;
@@ -956,7 +997,7 @@ int main(void)
              * before that. */
             static uint16_t start_watch;
             if (state == ST_STOP && adapt)
-                st_update(&su, &jl, &tuning, &gains);
+                st_update(&su, &jl, &motor, &tuning, &gains);
             if (start_new) {
                 start_new = 0;
                 start_watch = 1;

@@ -13,7 +13,11 @@ const motor_t MOTOR_LINIX_45ZWN24_40 = {
 
 const tuning_t TUNING_DEFAULT = {
     .f_current_hz = 288, .f_observer_hz = 300, .f_track_hz = 70,
-    .i_align = 1.0f, .i_start = 1.2f, .merge_hz = 40,
+    .i_align = 1.0f, .i_start = 1.2f,
+    /* The observer holds this motor down to 15 Hz el (1.35 V); the noise
+     * of its speed estimate grows below 30 Hz. 2.5 V: 26 Hz with the
+     * datasheet's Ke, 28 Hz with the measured 14.4 mV s/rad. */
+    .e_merge = 2.5f,
     .iq_max = 2.0f,
     /* Braking (regenerative) current limit: the 24 V adapter can't take
      * energy back, so hard braking pumps up the DC bus, the adapter drops
@@ -34,6 +38,12 @@ int16_t speed_zf(int32_t kp, int32_t ki)
         return 0;
     int32_t zf = ki * 128 / kp;
     return (int16_t)(zf > 16384 ? 16384 : zf);
+}
+
+float merge_hz(const motor_t *m, const tuning_t *t)
+{
+    float hz = t->e_merge / (2 * PI_F * m->ke);
+    return hz < MERGE_MIN_HZ ? MERGE_MIN_HZ : hz > MERGE_MAX_HZ ? MERGE_MAX_HZ : hz;
 }
 
 static const char *err;
@@ -96,6 +106,8 @@ const char *foc_gains_compute(foc_gains_t *g, const motor_t *m, const tuning_t *
     if (!(t->sp_weight >= 0) || !(t->sp_weight <= 1))
         return "sp_weight";
     g->spd_b = (int16_t)(t->sp_weight * 256 + 0.5f);
-    g->merge_hz = q(t->merge_hz, "merge_hz");
+    if (!(m->ke > 0) || !(t->e_merge > 0))
+        return "e_merge / Ke";
+    g->merge_hz = q(merge_hz(m, t), "merge_hz");
     return err;
 }
