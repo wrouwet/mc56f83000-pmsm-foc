@@ -596,11 +596,19 @@ void foc_update(foc_t *f)
                     e = 3200;
                 if (e < -3200)
                     e = -3200;
-                /* Motoring up to iq_max, braking up to iq_regen. */
-                /* (At standstill, from HFI, the direction asked for.) */
+                /* Motoring up to iq_max, braking up to iq_regen (the
+                 * adapter can't take energy back). Below 20 Hz by the
+                 * reference, iq_max both ways: the braking power, torque
+                 * times speed, stays below the copper loss there (5.4 W
+                 * against 6.2 W at 2 A and 20 Hz), nothing goes back to
+                 * the bus. With HFI's +-5 Hz the estimate's sign flipped
+                 * at a crawl and held the torque to iq_regen (0.3 A) much
+                 * of the time, and to hold against a hand pushing the
+                 * rotor back is braking. */
                 int fwd = f->speed_hz > 0 || (f->speed_hz == 0 && f->spd_ref >= 0);
-                int32_t hi = fwd ? f->g.iq_max : f->g.iq_regen;
-                int32_t lo = fwd ? -f->g.iq_regen : -f->g.iq_max;
+                int slow = sr < 20;
+                int32_t hi = fwd || slow ? f->g.iq_max : f->g.iq_regen;
+                int32_t lo = !fwd || slow ? -f->g.iq_max : -f->g.iq_regen;
                 /* Conditional integration: no integrating further into a
                  * limit (the braking limit is low), so the integral
                  * doesn't wind up and overshoot afterwards. */

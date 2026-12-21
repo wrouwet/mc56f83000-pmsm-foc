@@ -41,6 +41,13 @@ void jl_push(jlive_t *j, const foc_t *f, uint16_t stamp)
 {
     if (f->tick != 0 || f->blend < 2048)        /* once per speed-loop tick, on the observer */
         return;
+    /* On the back-EMF above 25 Hz only: below, HFI's speed ripple and the
+     * cogging's real one (neither in iq) passed as strong accelerations
+     * and pulled the inertia to a third (84000 samples in 30 min of the
+     * demo with its 2-20 Hz segments). A gap restarts the filters. */
+    int16_t hz = (int16_t)(((int32_t)f->w_filt * 400) >> 15);
+    if (f->hfi || (hz < 25 && hz > -25))
+        return;
     uint16_t k = j->head % JL_RING;
     j->w[k] = f->w_filt;
     j->iq[k] = f->iq_ref;

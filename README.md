@@ -199,7 +199,10 @@ Only strong accelerations (above 250 Hz/s, the autotuner's probe steps)
 are fitted: on the 80 Hz/s ramps the acceleration current is the size of
 the friction model's error, and at steady speed the speed loop's answer to
 the ripple correlates iq with the noisy df; both pulled J 10-20 % low over
-minutes. In between, the estimate holds. Every 200 ms the speed PI is set
+minutes. In between, the estimate holds. Only on the back-EMF above 25 Hz:
+at low speed HFI's speed ripple and the cogging's real one, neither in iq,
+passed as strong accelerations and pulled J to a third in 30 min of the
+demo's 2-20 Hz segments (and the speed gains with it). Every 200 ms the speed PI is set
 from a: kp = 2 ws a (10 Hz), ki = ki_ratio ws^2 a, Ke not needed. The
 speed PI doesn't integrate into its limits (conditional integration; the
 braking limit is only 0.3 A), works on a 1/16 Hz speed error (whole Hz
@@ -304,6 +307,12 @@ Three refinements, all running in the background:
 - **The speed loop below 30 Hz** sees the speed averaged over one cogging
   period, at most 8 ms (17 ms at 10 Hz cost the loop its margin: it rang
   at 15 Hz).
+- **Full current both ways below 20 Hz.** The braking limit (0.3 A, the
+  adapter can't take energy back) follows the speed estimate's sign; at a
+  crawl HFI's +-5 Hz flipped it, and holding against a hand that pushes the
+  rotor back is braking: the motor had little torque at low speed. Below
+  20 Hz the braking power (torque times speed) stays under the copper loss
+  (5.4 W against 6.2 W at 2 A and 20 Hz), so iq_max applies both ways.
 
 | HFI, speed estimate | before | map + averaging |
 |---|---|---|
